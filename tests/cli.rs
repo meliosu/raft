@@ -94,12 +94,13 @@ fn in_memory_binary_reads_config_and_commits_without_a_state_directory() {
         sleep(Duration::from_millis(10));
     }
     let (status, proposal) =
-        request(address, "POST", "/api/logs", r#"{"command":"volatile"}"#).unwrap();
+        request(address, "POST", "/api/logs", r#"{"command":{"op":"inc"}}"#).unwrap();
     assert_eq!(status, 201);
     assert_eq!(proposal["index"], 2);
+    assert_eq!(proposal["state"], json!({"value":1}));
     let (status, logs) = request(address, "GET", "/api/logs", "").unwrap();
     assert_eq!(status, 200);
-    assert_eq!(logs["entries"][1]["command"], "volatile");
+    assert_eq!(logs["entries"][1]["command"], json!({"op":"inc"}));
     assert_eq!(logs["entries"][1]["committed"], true);
     drop(child);
     assert!(!state.exists());

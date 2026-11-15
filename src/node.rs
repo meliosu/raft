@@ -1,7 +1,7 @@
-//! One task owns all Raft state. Network I/O is concurrent and bounded per peer;
+//! One task owns Raft and application state. Network I/O is bounded per peer;
 //! When enabled, durable mutations run on the blocking pool before acknowledgement.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -26,16 +26,27 @@ use crate::{
         election_client::ElectionClient,
     },
     replication::{Entry, MAX_PAGE_ENTRIES, MAX_RPC_BYTES, ReplicatedLog, validate_command},
+    state_machine::{CommandError, Counter, StateMachine},
     storage::{HardState, Storage},
 };
 
 const MAX_PENDING: usize = 128;
+const MAX_APPLY_BATCH: u64 = 64;
 
 #[derive(Debug)]
 pub enum ClientError {
-    NotLeader { leader_id: Option<u64> },
+    NotLeader {
+        leader_id: Option<u64>,
+    },
     Busy,
     InvalidCommand,
+    Rejected(CommandError),
+    Application {
+        index: u64,
+        term: u64,
+        error: CommandError,
+        state: Value,
+    },
     OutcomeUnknown,
     Unavailable,
 }
@@ -44,6 +55,7 @@ pub enum ClientError {
 pub struct Proposal {
     pub index: u64,
     pub term: u64,
+    pub state: Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -110,7 +122,6 @@ struct Progress {
 }
 
 struct Pending {
-    index: u64,
     term: u64,
     reply: oneshot::Sender<Result<Proposal, ClientError>>,
 }
@@ -119,6 +130,8 @@ pub struct Node {
     config: Config,
     election: Election,
     log: ReplicatedLog,
+    state_machine: Box<dyn StateMachine>,
+    last_applied: u64,
     // The live term/vote/log always belong to this task. None disables only
     // disk persistence, without introducing a second in-memory copy of state.
     storage: Option<Arc<Storage>>,
@@ -131,14 +144,14 @@ pub struct Node {
     next_heartbeat: Instant,
     leader_term: Option<u64>,
     progress: HashMap<u64, Progress>,
-    pending: Vec<Pending>,
+    pending: BTreeMap<u64, Pending>,
 }
 
 impl Node {
     pub async fn new(
         config: Config,
     ) -> Result<(Self, mpsc::Sender<Inbound>, watch::Receiver<Status>)> {
-        Self::initialize(config, false).await
+        Self::with_state_machine(config, Box::<Counter>::default()).await
     }
 
     /// Start with empty, volatile state and never access the data directory.
@@ -147,12 +160,30 @@ impl Node {
     pub async fn new_in_memory(
         config: Config,
     ) -> Result<(Self, mpsc::Sender<Inbound>, watch::Receiver<Status>)> {
-        Self::initialize(config, true).await
+        Self::in_memory_with_state_machine(config, Box::<Counter>::default()).await
+    }
+
+    /// Start a durable node with a fresh, application-provided state machine.
+    /// Its initial state and schema must match every other cluster member.
+    pub async fn with_state_machine(
+        config: Config,
+        state_machine: Box<dyn StateMachine>,
+    ) -> Result<(Self, mpsc::Sender<Inbound>, watch::Receiver<Status>)> {
+        Self::initialize(config, false, state_machine).await
+    }
+
+    /// As above, but without accessing durable storage.
+    pub async fn in_memory_with_state_machine(
+        config: Config,
+        state_machine: Box<dyn StateMachine>,
+    ) -> Result<(Self, mpsc::Sender<Inbound>, watch::Receiver<Status>)> {
+        Self::initialize(config, true, state_machine).await
     }
 
     async fn initialize(
         config: Config,
         in_memory: bool,
+        state_machine: Box<dyn StateMachine>,
     ) -> Result<(Self, mpsc::Sender<Inbound>, watch::Receiver<Status>)> {
         config.validate()?;
         let id = config.id();
@@ -178,7 +209,7 @@ impl Node {
             election.hard.voted_for,
             log.last_index()
         );
-        let snapshot = Self::snapshot(&election, &log);
+        let snapshot = Self::snapshot(&election, &log, 0);
         let (sender, inbound) = mpsc::channel(128);
         let (status, receiver) = watch::channel(snapshot);
         let mut clients = HashMap::new();
@@ -199,6 +230,8 @@ impl Node {
                 config,
                 election,
                 log,
+                state_machine,
+                last_applied: 0,
                 storage,
                 inbound,
                 status,
@@ -209,14 +242,14 @@ impl Node {
                 next_heartbeat: Instant::now(),
                 leader_term: None,
                 progress: HashMap::new(),
-                pending: Vec::new(),
+                pending: BTreeMap::new(),
             },
             sender,
             receiver,
         ))
     }
 
-    fn snapshot(election: &Election, log: &ReplicatedLog) -> Status {
+    fn snapshot(election: &Election, log: &ReplicatedLog, last_applied: u64) -> Status {
         Status {
             node_id: election.id,
             role: election.role,
@@ -224,6 +257,7 @@ impl Node {
             leader_id: election.leader_id,
             last_log_index: log.last_index(),
             commit_index: log.commit_index,
+            last_applied,
         }
     }
 
@@ -411,6 +445,8 @@ impl Node {
                     let _ = reply.send(Err(ClientError::Busy));
                 } else if validate_command(&command).is_err() {
                     let _ = reply.send(Err(ClientError::InvalidCommand));
+                } else if let Err(error) = self.state_machine.validate(&command) {
+                    let _ = reply.send(Err(ClientError::Rejected(error)));
                 } else {
                     let index = self
                         .log
@@ -427,7 +463,7 @@ impl Node {
                         }],
                     )
                     .await?;
-                    self.pending.push(Pending { index, term, reply });
+                    self.pending.insert(index, Pending { term, reply });
                 }
             }
             Inbound::ReadLog { from, limit, reply } => {
@@ -552,6 +588,7 @@ impl Node {
             self.leader_term = None;
             self.progress.clear();
         }
+        self.apply_committed()?;
         self.resolve_proposals();
         self.publish_status();
         if self.election.role == Role::Leader {
@@ -614,32 +651,79 @@ impl Node {
         }
     }
 
+    fn apply_committed(&mut self) -> Result<()> {
+        // Bound replay work so heartbeats, RPCs, and shutdown can run even when
+        // rebuilding a large committed prefix after a restart.
+        let end = self
+            .log
+            .commit_index
+            .min(self.last_applied.saturating_add(MAX_APPLY_BATCH));
+        while self.last_applied < end {
+            let index = self.last_applied + 1;
+            let entry = self
+                .log
+                .entry(index)
+                .context("committed entry is missing")?;
+            let result = if let Some(command) = &entry.command {
+                // Incompatible historical commands are not silently dropped.
+                self.state_machine.validate(command).with_context(|| {
+                    format!("committed entry {index} is incompatible with the state machine")
+                })?;
+                self.state_machine.apply(command)
+            } else {
+                Ok(())
+            };
+            self.last_applied = index;
+
+            if let Some(pending) = self.pending.remove(&index) {
+                if pending.reply.is_closed() {
+                    continue;
+                }
+                if pending.term != entry.term || entry.command.is_none() {
+                    let _ = pending.reply.send(Err(ClientError::OutcomeUnknown));
+                    continue;
+                }
+                // Capture now, not after applying later entries in this batch.
+                let state = self.state_machine.state();
+                let response = match result {
+                    Ok(()) => Ok(Proposal {
+                        index,
+                        term: entry.term,
+                        state,
+                    }),
+                    Err(error) => Err(ClientError::Application {
+                        index,
+                        term: entry.term,
+                        error,
+                        state,
+                    }),
+                };
+                let _ = pending.reply.send(response);
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_proposals(&mut self) {
-        let mut waiting = Vec::new();
-        for pending in self.pending.drain(..) {
+        for (index, pending) in std::mem::take(&mut self.pending) {
             if pending.reply.is_closed() {
                 continue;
             }
-            if pending.index <= self.log.commit_index
-                && self.log.term(pending.index) == Some(pending.term)
-            {
-                let _ = pending.reply.send(Ok(Proposal {
-                    index: pending.index,
-                    term: pending.term,
-                }));
-            } else if self.election.role != Role::Leader
-                || pending.term != self.election.hard.current_term
+            let committed =
+                index <= self.log.commit_index && self.log.term(index) == Some(pending.term);
+            if !committed
+                && (self.election.role != Role::Leader
+                    || pending.term != self.election.hard.current_term)
             {
                 let _ = pending.reply.send(Err(ClientError::OutcomeUnknown));
             } else {
-                waiting.push(pending);
+                self.pending.insert(index, pending);
             }
         }
-        self.pending = waiting;
     }
 
     fn publish_status(&self) {
-        let snapshot = Self::snapshot(&self.election, &self.log);
+        let snapshot = Self::snapshot(&self.election, &self.log, self.last_applied);
         let before = self.status.borrow().clone();
         if before != snapshot {
             if (before.role, before.current_term, before.leader_id)
@@ -706,6 +790,7 @@ impl Node {
             };
             tokio::select! {
                 _ = shutdown.cancelled() => break,
+                _ = tokio::task::yield_now(), if self.last_applied < self.log.commit_index => {},
                 event = self.inbound.recv() => {
                     let Some(event) = event else { break; };
                     self.handle_inbound(event).await?;
@@ -727,7 +812,7 @@ impl Node {
             self.maintain().await?;
         }
         self.calls.abort_all();
-        for pending in self.pending.drain(..) {
+        for (_, pending) in self.pending {
             let _ = pending.reply.send(Err(ClientError::OutcomeUnknown));
         }
         info!("node={} Raft task stopped", self.config.id());
@@ -741,6 +826,24 @@ mod tests {
     use crate::config::Peer;
     use serde_json::json;
     use tempfile::{TempDir, tempdir};
+
+    // Protocol tests can still use arbitrary JSON without coupling Raft to the
+    // example counter's schema. Also exercises constructor injection.
+    #[derive(Default)]
+    struct Echo(Value);
+
+    impl StateMachine for Echo {
+        fn validate(&self, _: &Value) -> Result<(), CommandError> {
+            Ok(())
+        }
+        fn apply(&mut self, command: &Value) -> Result<(), CommandError> {
+            self.0 = command.clone();
+            Ok(())
+        }
+        fn state(&self) -> Value {
+            self.0.clone()
+        }
+    }
 
     fn config(count: u64, data_dir: std::path::PathBuf) -> Config {
         Config {
@@ -758,8 +861,28 @@ mod tests {
 
     async fn node(count: u64) -> (TempDir, Node, watch::Receiver<Status>) {
         let dir = tempdir().unwrap();
-        let (node, _, status) = Node::new(config(count, dir.path().into())).await.unwrap();
+        let (node, _, status) =
+            Node::with_state_machine(config(count, dir.path().into()), Box::<Echo>::default())
+                .await
+                .unwrap();
         (dir, node, status)
+    }
+
+    async fn counter_node(count: u64) -> (TempDir, Node, watch::Receiver<Status>) {
+        let dir = tempdir().unwrap();
+        let (node, _, status) = Node::new_in_memory(config(count, dir.path().into()))
+            .await
+            .unwrap();
+        (dir, node, status)
+    }
+
+    async fn append(node: &mut Node, request: AppendEntriesRequest) {
+        let (tx, rx) = oneshot::channel();
+        node.handle_inbound(Inbound::Append(request, tx))
+            .await
+            .unwrap();
+        assert!(rx.await.unwrap().unwrap().success);
+        node.maintain().await.unwrap();
     }
 
     async fn become_leader(node: &mut Node) {
@@ -925,6 +1048,7 @@ mod tests {
         node.maintain().await.unwrap();
         let result = rx.await.unwrap().unwrap();
         assert_eq!(result.index, 2);
+        assert_eq!(result.state, Value::Null); // injected Echo, not Counter
         assert_eq!(node.log.entry(2).unwrap().command, Some(Value::Null));
         assert_eq!(status.borrow().commit_index, 2);
     }
@@ -1000,7 +1124,9 @@ mod tests {
         assert!(rx.await.unwrap().unwrap().success);
         let config = node.config.clone();
         drop(node);
-        let (mut node, _sender, _) = Node::new(config).await.unwrap();
+        let (mut node, _sender, _) = Node::with_state_machine(config, Box::<Echo>::default())
+            .await
+            .unwrap();
         assert_eq!(node.log.entry(1).unwrap().command, Some(json!("durable")));
         assert_eq!(node.election.hard.current_term, 3);
         let (tx, rx) = oneshot::channel();
@@ -1066,7 +1192,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("unused/nested/state");
         let config = config(3, path.clone());
-        let (mut node, _sender, status) = Node::new_in_memory(config.clone()).await.unwrap();
+        let (mut node, _sender, status) =
+            Node::in_memory_with_state_machine(config.clone(), Box::<Echo>::default())
+                .await
+                .unwrap();
         assert!(node.storage.is_none());
         for (candidate_id, granted) in [(2, true), (3, false)] {
             let (tx, rx) = oneshot::channel();
@@ -1171,11 +1300,348 @@ mod tests {
         let (mut node, _, _) = Node::new_in_memory(config(1, path.clone())).await.unwrap();
         become_leader(&mut node).await;
         let (tx, rx) = oneshot::channel();
-        node.handle_inbound(Inbound::Propose(json!("test"), tx))
+        node.handle_inbound(Inbound::Propose(json!({"op":"inc"}), tx))
             .await
             .unwrap();
         node.maintain().await.unwrap();
         assert_eq!(rx.await.unwrap().unwrap().index, 2);
         assert_eq!(std::fs::read(path).unwrap(), b"untouched");
+    }
+
+    #[tokio::test]
+    async fn each_proposal_returns_its_own_state_when_a_batch_commits() {
+        let (_dir, mut node, status) = counter_node(3).await;
+        become_leader(&mut node).await;
+        let mut replies = Vec::new();
+        for op in ["inc", "inc", "dec", "reset", "dec"] {
+            let (tx, rx) = oneshot::channel();
+            node.handle_inbound(Inbound::Propose(json!({"op":op}), tx))
+                .await
+                .unwrap();
+            replies.push(rx);
+        }
+        assert_eq!(node.state_machine.state(), json!({"value":0}));
+        for rx in &mut replies {
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        node.handle_completion(completion(2, 1, 6, 1, true))
+            .await
+            .unwrap();
+        node.maintain().await.unwrap();
+        for (offset, (rx, expected)) in replies.into_iter().zip([1, 2, 1, 0, -1]).enumerate() {
+            let result = rx.await.unwrap().unwrap();
+            assert_eq!(result.index, offset as u64 + 2);
+            assert_eq!(result.state, json!({"value":expected}));
+        }
+        assert_eq!(status.borrow().last_applied, 6);
+        assert_eq!(node.state_machine.state(), json!({"value":-1}));
+    }
+
+    #[tokio::test]
+    async fn invalid_counter_commands_never_enter_the_log() {
+        let (_dir, mut node, _) = counter_node(1).await;
+        become_leader(&mut node).await;
+        for command in [
+            Value::Null,
+            json!("inc"),
+            json!({"op":"other"}),
+            json!({"op":"inc","extra":1}),
+        ] {
+            let (tx, rx) = oneshot::channel();
+            node.handle_inbound(Inbound::Propose(command, tx))
+                .await
+                .unwrap();
+            assert!(matches!(rx.await.unwrap(), Err(ClientError::Rejected(_))));
+            assert_eq!(node.log.last_index(), 1);
+            assert_eq!(node.state_machine.state(), json!({"value":0}));
+        }
+    }
+
+    #[tokio::test]
+    async fn followers_apply_only_committed_entries_and_duplicates_do_not_apply_twice() {
+        let (_dir, mut node, _) = counter_node(3).await;
+        let mut request = AppendEntriesRequest {
+            term: 1,
+            leader_id: 2,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![
+                Entry {
+                    term: 1,
+                    command: Some(json!({"op":"inc"})),
+                }
+                .wire(),
+                Entry {
+                    term: 1,
+                    command: Some(json!({"op":"reset"})),
+                }
+                .wire(),
+            ],
+            leader_commit: 0,
+        };
+        append(&mut node, request.clone()).await;
+        assert_eq!(node.last_applied, 0);
+        assert_eq!(node.state_machine.state(), json!({"value":0}));
+        request.leader_commit = 1;
+        for _ in 0..3 {
+            append(&mut node, request.clone()).await;
+        }
+        assert_eq!(node.last_applied, 1);
+        assert_eq!(node.state_machine.state(), json!({"value":1}));
+        let replacement = AppendEntriesRequest {
+            term: 2,
+            leader_id: 3,
+            prev_log_index: 1,
+            prev_log_term: 1,
+            entries: vec![
+                Entry {
+                    term: 2,
+                    command: Some(json!({"op":"inc"})),
+                }
+                .wire(),
+            ],
+            leader_commit: 2,
+        };
+        for _ in 0..3 {
+            append(&mut node, replacement.clone()).await;
+        }
+        assert_eq!(node.last_applied, 2);
+        assert_eq!(node.state_machine.state(), json!({"value":2}));
+    }
+
+    #[tokio::test]
+    async fn durable_restart_replays_only_the_prefix_proven_committed() {
+        let dir = tempdir().unwrap();
+        let config = config(3, dir.path().into());
+        let (mut node, _, _) = Node::new(config.clone()).await.unwrap();
+        append(
+            &mut node,
+            AppendEntriesRequest {
+                term: 1,
+                leader_id: 2,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: ["inc", "inc", "reset"]
+                    .into_iter()
+                    .map(|op| {
+                        Entry {
+                            term: 1,
+                            command: Some(json!({"op":op})),
+                        }
+                        .wire()
+                    })
+                    .collect(),
+                leader_commit: 2,
+            },
+        )
+        .await;
+        assert_eq!(node.state_machine.state(), json!({"value":2}));
+        drop(node);
+        let (mut node, _, _) = Node::new(config).await.unwrap();
+        node.maintain().await.unwrap();
+        assert_eq!(node.last_applied, 0);
+        assert_eq!(node.state_machine.state(), json!({"value":0}));
+        // This heartbeat proves only the first entry, not the trailing suffix.
+        append(
+            &mut node,
+            AppendEntriesRequest {
+                term: 2,
+                leader_id: 2,
+                prev_log_index: 1,
+                prev_log_term: 1,
+                entries: vec![],
+                leader_commit: 1,
+            },
+        )
+        .await;
+        assert_eq!(node.state_machine.state(), json!({"value":1}));
+        append(
+            &mut node,
+            AppendEntriesRequest {
+                term: 2,
+                leader_id: 2,
+                prev_log_index: 2,
+                prev_log_term: 1,
+                entries: vec![
+                    Entry {
+                        term: 2,
+                        command: Some(json!({"op":"dec"})),
+                    }
+                    .wire(),
+                ],
+                leader_commit: 3,
+            },
+        )
+        .await;
+        assert_eq!(node.last_applied, 3);
+        assert_eq!(node.state_machine.state(), json!({"value":1}));
+    }
+
+    #[tokio::test]
+    async fn bounded_replay_preserves_committed_replies_across_stepdown() {
+        let (_dir, mut node, status) = counter_node(3).await;
+        become_leader(&mut node).await;
+        let mut replies = Vec::new();
+        for _ in 0..MAX_PENDING {
+            let (tx, rx) = oneshot::channel();
+            node.handle_inbound(Inbound::Propose(json!({"op":"inc"}), tx))
+                .await
+                .unwrap();
+            replies.push(rx);
+        }
+        let mut last = replies.pop().unwrap();
+        node.handle_completion(completion(2, 1, MAX_PENDING as u64 + 1, 1, true))
+            .await
+            .unwrap();
+        node.maintain().await.unwrap();
+        assert_eq!(status.borrow().last_applied, MAX_APPLY_BATCH);
+        let mut next = node.election.clone();
+        next.observe_term(2);
+        node.commit_election(next).await.unwrap();
+        node.maintain().await.unwrap();
+        assert_eq!(node.last_applied, 2 * MAX_APPLY_BATCH);
+        assert!(matches!(
+            last.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        node.maintain().await.unwrap();
+        assert_eq!(
+            last.await.unwrap().unwrap().state,
+            json!({"value":MAX_PENDING})
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_out_or_disconnected_proposals_still_apply_if_committed() {
+        let (_dir, mut node, _) = counter_node(3).await;
+        become_leader(&mut node).await;
+        let (tx, rx) = oneshot::channel();
+        node.handle_inbound(Inbound::Propose(json!({"op":"inc"}), tx))
+            .await
+            .unwrap();
+        drop(rx);
+        node.maintain().await.unwrap(); // cleans up the canceled client, not its log entry
+        assert!(node.pending.is_empty());
+        node.handle_completion(completion(2, 1, 2, 1, true))
+            .await
+            .unwrap();
+        node.maintain().await.unwrap();
+        assert_eq!(node.state_machine.state(), json!({"value":1}));
+        assert_eq!(node.last_applied, 2);
+    }
+
+    #[tokio::test]
+    async fn application_rejection_consumes_the_entry_and_later_commands_continue() {
+        struct RejectInc(Counter);
+        impl StateMachine for RejectInc {
+            fn validate(&self, command: &Value) -> Result<(), CommandError> {
+                self.0.validate(command)
+            }
+            fn apply(&mut self, command: &Value) -> Result<(), CommandError> {
+                if command["op"] == "inc" {
+                    Err(CommandError::new("example_rejection", "rejected"))
+                } else {
+                    self.0.apply(command)
+                }
+            }
+            fn state(&self) -> Value {
+                self.0.state()
+            }
+        }
+        let dir = tempdir().unwrap();
+        let (mut node, _, _) = Node::in_memory_with_state_machine(
+            config(1, dir.path().into()),
+            Box::new(RejectInc(Counter::default())),
+        )
+        .await
+        .unwrap();
+        become_leader(&mut node).await;
+        let (tx, rx) = oneshot::channel();
+        node.handle_inbound(Inbound::Propose(json!({"op":"inc"}), tx))
+            .await
+            .unwrap();
+        node.maintain().await.unwrap();
+        let Err(ClientError::Application {
+            index,
+            error,
+            state,
+            ..
+        }) = rx.await.unwrap()
+        else {
+            panic!("expected application rejection")
+        };
+        assert_eq!(index, 2);
+        assert_eq!(error.code, "example_rejection");
+        assert_eq!(state, json!({"value":0}));
+        assert_eq!(node.last_applied, 2);
+        let (tx, rx) = oneshot::channel();
+        node.handle_inbound(Inbound::Propose(json!({"op":"dec"}), tx))
+            .await
+            .unwrap();
+        node.maintain().await.unwrap();
+        assert_eq!(rx.await.unwrap().unwrap().state, json!({"value":-1}));
+    }
+
+    #[tokio::test]
+    async fn incompatible_historical_commands_are_not_silently_skipped() {
+        let (_dir, mut node, _) = counter_node(3).await;
+        append(
+            &mut node,
+            AppendEntriesRequest {
+                term: 1,
+                leader_id: 2,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![
+                    Entry {
+                        term: 1,
+                        command: Some(Value::Null),
+                    }
+                    .wire(),
+                ],
+                leader_commit: 0,
+            },
+        )
+        .await;
+        node.log.commit_index = 1;
+        assert!(
+            node.maintain()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("incompatible")
+        );
+        assert_eq!(node.last_applied, 0);
+    }
+
+    #[tokio::test]
+    async fn new_leader_noop_can_commit_and_replay_an_inherited_uncommitted_command() {
+        let dir = tempdir().unwrap();
+        let config = config(1, dir.path().into());
+        let (mut node, _, _) = Node::new(config.clone()).await.unwrap();
+        let mut next = node.election.clone();
+        next.observe_term(1);
+        node.commit_election(next).await.unwrap();
+        // Crash after local persistence, before advancing commitment/application.
+        node.replace_log_suffix(
+            1,
+            vec![Entry {
+                term: 1,
+                command: Some(json!({"op":"inc"})),
+            }],
+        )
+        .await
+        .unwrap();
+        drop(node);
+        let (mut node, _, status) = Node::new(config).await.unwrap();
+        assert_eq!(node.last_applied, 0);
+        assert_eq!(node.state_machine.state(), json!({"value":0}));
+        become_leader(&mut node).await;
+        assert_eq!(node.election.hard.current_term, 2);
+        assert_eq!(status.borrow().last_applied, 2);
+        assert_eq!(node.state_machine.state(), json!({"value":1}));
     }
 }

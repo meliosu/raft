@@ -119,6 +119,7 @@ pub struct Status {
     pub leader_id: Option<u64>,
     pub last_log_index: u64,
     pub commit_index: u64,
+    pub last_applied: u64,
 }
 
 #[derive(Clone)]

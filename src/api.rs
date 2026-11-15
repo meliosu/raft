@@ -133,6 +133,24 @@ impl IntoResponse for ClientError {
                 StatusCode::BAD_REQUEST,
                 json!({ "error": "invalid_request" }),
             ),
+            Self::Rejected(error) => (
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": error.code, "message": error.message,
+                }),
+            ),
+            Self::Application {
+                index,
+                term,
+                error,
+                state,
+            } => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "error": error.code, "message": error.message, "index": index,
+                    "term": term, "committed": true, "state": state,
+                }),
+            ),
             Self::OutcomeUnknown => (
                 StatusCode::GATEWAY_TIMEOUT,
                 json!({ "error": "outcome_unknown", "message": "The entry may still commit; retrying can duplicate the command." }),
@@ -164,6 +182,7 @@ mod tests {
             leader_id: Some(2),
             last_log_index: 5,
             commit_index: 4,
+            last_applied: 4,
         });
         let (sender, receiver) = mpsc::channel(8);
         (router(status, sender), receiver)
@@ -194,6 +213,7 @@ mod tests {
         let value = body(response).await;
         assert_eq!(value["last_log_index"], 5);
         assert_eq!(value["commit_index"], 4);
+        assert_eq!(value["last_applied"], 4);
     }
 
     #[tokio::test]
@@ -315,5 +335,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn successful_proposal_includes_the_application_state() {
+        let (app, mut receiver) = app();
+        let call = tokio::spawn(
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/logs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"command":{"op":"inc"}}"#))
+                    .unwrap(),
+            ),
+        );
+        let Inbound::Propose(_, reply) = receiver.recv().await.unwrap() else {
+            panic!("expected proposal")
+        };
+        reply
+            .send(Ok(Proposal {
+                index: 6,
+                term: 3,
+                state: json!({"value":7}),
+            }))
+            .unwrap();
+        let response = call.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            body(response).await,
+            json!({"index":6, "term":3, "state":{"value":7}})
+        );
+    }
+
+    #[tokio::test]
+    async fn application_rejection_reports_committed_index_and_unchanged_state() {
+        let response = ClientError::Application {
+            index: 6,
+            term: 3,
+            error: crate::state_machine::CommandError::new("counter_overflow", "out of range"),
+            state: json!({"value": i64::MAX}),
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let value = body(response).await;
+        assert_eq!(value["error"], "counter_overflow");
+        assert_eq!(value["committed"], true);
+        assert_eq!(value["index"], 6);
+        assert_eq!(value["state"], json!({"value":i64::MAX}));
     }
 }

@@ -262,7 +262,14 @@ impl Cluster {
                 for i in 0..self.running.len() {
                     if self.running[i].is_some() {
                         let page = self.logs(i).await;
-                        all &= page.commit_index >= index;
+                        all &= page.commit_index >= index
+                            && self.running[i]
+                                .as_ref()
+                                .unwrap()
+                                .status
+                                .borrow()
+                                .last_applied
+                                >= index;
                     }
                 }
                 if all {
@@ -289,12 +296,11 @@ async fn replicates_batches_catches_up_offline_follower_and_recovers_cluster() {
     let lagging = (leader + 1) % 3;
     cluster.stop(lagging).await;
     let mut last = 0;
-    // More than a single count-bounded batch, including a null command.
+    // More than a single count-bounded batch.
     for n in 0..70 {
-        last = cluster
-            .propose(leader, if n == 0 { Value::Null } else { json!({"n": n}) })
-            .await
-            .index;
+        let proposal = cluster.propose(leader, json!({"op":"inc"})).await;
+        assert_eq!(proposal.state, json!({"value":n + 1}));
+        last = proposal.index;
     }
     let expected = serde_json::to_value(cluster.logs(leader).await.entries).unwrap();
     cluster.start(lagging).await;
@@ -311,7 +317,8 @@ async fn replicates_batches_catches_up_offline_follower_and_recovers_cluster() {
         cluster.start(i).await;
     }
     let new_leader = cluster.leader().await;
-    let proposal = cluster.propose(new_leader, json!("after restart")).await;
+    let proposal = cluster.propose(new_leader, json!({"op":"inc"})).await;
+    assert_eq!(proposal.state, json!({"value":71}));
     cluster.caught_up(proposal.index).await;
     for i in 0..3 {
         let page = cluster.logs(i).await;
@@ -321,7 +328,7 @@ async fn replicates_batches_catches_up_offline_follower_and_recovers_cluster() {
         );
         assert_eq!(
             page.entries[(proposal.index - 1) as usize].command,
-            Some(json!("after restart"))
+            Some(json!({"op":"inc"}))
         );
     }
     cluster.shutdown().await;
@@ -340,7 +347,8 @@ async fn in_memory_cluster_replicates_and_heals_partitions_without_state_files()
 async fn check_partition_recovery(in_memory: bool) {
     let mut cluster = Cluster::with_memory(3, in_memory).await;
     let old = cluster.leader().await;
-    let base = cluster.propose(old, json!("committed prefix")).await;
+    let base = cluster.propose(old, json!({"op":"inc"})).await;
+    assert_eq!(base.state, json!({"value":1}));
     cluster.caught_up(base.index).await;
     let old_term = cluster.running[old]
         .as_ref()
@@ -352,10 +360,7 @@ async fn check_partition_recovery(in_memory: bool) {
     let (reply, mut receiver) = oneshot::channel();
     cluster
         .sender(old)
-        .send(Inbound::Propose(
-            json!("isolated uncommitted command"),
-            reply,
-        ))
+        .send(Inbound::Propose(json!({"op":"dec"}), reply))
         .await
         .unwrap();
     let page = cluster.logs(old).await;
@@ -366,7 +371,10 @@ async fn check_partition_recovery(in_memory: bool) {
         Err(oneshot::error::TryRecvError::Empty)
     ));
     let leader = cluster.leader_at_least(old_term + 1).await;
-    let committed = cluster.propose(leader, json!("majority command")).await;
+    let inherited = cluster.propose(leader, json!({"op":"inc"})).await;
+    assert_eq!(inherited.state, json!({"value":2}));
+    let committed = cluster.propose(leader, json!({"op":"reset"})).await;
+    assert_eq!(committed.state, json!({"value":0}));
     assert!(matches!(
         receiver.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
@@ -386,13 +394,13 @@ async fn check_partition_recovery(in_memory: bool) {
         assert_eq!(serde_json::to_value(&page.entries).unwrap(), expected);
         assert_eq!(
             page.entries[(base.index - 1) as usize].command,
-            Some(json!("committed prefix"))
+            Some(json!({"op":"inc"}))
         );
         assert!(
             !page
                 .entries
                 .iter()
-                .any(|entry| entry.command == Some(json!("isolated uncommitted command")))
+                .any(|entry| entry.command == Some(json!({"op":"dec"})))
         );
     }
     cluster.shutdown().await;
@@ -408,12 +416,13 @@ async fn rest_proposals_and_paginated_inspection_on_every_node() {
     let running = cluster.running[leader].as_ref().unwrap();
     let app = raft::api::router(running.status.clone(), running.sender.clone());
     let response = app
+        .clone()
         .oneshot(
             HttpRequest::builder()
                 .method("POST")
                 .uri("/api/logs")
                 .header("content-type", "application/json")
-                .body(Body::from(r#"{"command":{"operation":"example"}}"#))
+                .body(Body::from(r#"{"command":{"op":"inc"}}"#))
                 .unwrap(),
         )
         .await
@@ -422,7 +431,29 @@ async fn rest_proposals_and_paginated_inspection_on_every_node() {
     let proposal: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
     let index = proposal["index"].as_u64().unwrap();
+    assert_eq!(proposal["state"], json!({"value":1}));
     cluster.caught_up(index).await;
+
+    for command in [
+        Value::Null,
+        json!({"op":"other"}),
+        json!({"op":"inc","amount":2}),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/logs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"command":command}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(cluster.logs(leader).await.last_log_index, index);
 
     for i in 0..3 {
         let running = cluster.running[i].as_ref().unwrap();
@@ -442,10 +473,7 @@ async fn rest_proposals_and_paginated_inspection_on_every_node() {
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(page["node_id"], i as u64 + 1);
         assert_eq!(page["entries"][0]["index"], index);
-        assert_eq!(
-            page["entries"][0]["command"],
-            json!({"operation": "example"})
-        );
+        assert_eq!(page["entries"][0]["command"], json!({"op": "inc"}));
         assert_eq!(page["entries"][0]["committed"], true);
         if i != leader {
             let response = app
@@ -462,5 +490,45 @@ async fn rest_proposals_and_paginated_inspection_on_every_node() {
             assert_eq!(response.status(), StatusCode::CONFLICT);
         }
     }
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_rest_requests_return_state_at_their_own_log_positions() {
+    let mut cluster = Cluster::with_memory(3, true).await;
+    let leader = cluster.leader().await;
+    let running = cluster.running[leader].as_ref().unwrap();
+    let app = raft::api::router(running.status.clone(), running.sender.clone());
+    let mut requests = JoinSet::new();
+    for _ in 0..40 {
+        let app = app.clone();
+        requests.spawn(async move {
+            let response = app
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/api/logs")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"command":{"op":"inc"}}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+            serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 4096).await.unwrap())
+                .unwrap()
+        });
+    }
+    let mut results = Vec::new();
+    while let Some(result) = requests.join_next().await {
+        results.push(result.unwrap());
+    }
+    results.sort_by_key(|result| result["index"].as_u64().unwrap());
+    for (offset, result) in results.iter().enumerate() {
+        assert_eq!(result["state"], json!({"value":offset + 1}));
+    }
+    cluster
+        .caught_up(results.last().unwrap()["index"].as_u64().unwrap())
+        .await;
     cluster.shutdown().await;
 }
