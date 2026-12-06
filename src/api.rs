@@ -2,7 +2,10 @@ use std::time::Duration;
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Query, State},
+    extract::{
+        DefaultBodyLimit, Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
@@ -17,8 +20,9 @@ use tokio::{
 
 use crate::{
     election::Status,
-    node::{ClientError, Inbound, LogPage, Proposal},
-    replication::{MAX_COMMAND_BYTES, MAX_PAGE_ENTRIES, validate_command},
+    node::{ClientError, Inbound},
+    replication::{MAX_COMMAND_BYTES, validate_command},
+    state_machine::KeyValueCommand,
 };
 
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -31,136 +35,163 @@ struct ApiState {
 
 pub fn router(status: watch::Receiver<Status>, sender: mpsc::Sender<Inbound>) -> Router {
     Router::new()
-        .route("/api/status", get(get_status))
-        .route("/api/logs", get(get_logs).post(post_log))
+        .route("/query", get(get_query).post(post_query))
+        .route("/log", get(get_log))
         .layer(DefaultBodyLimit::max(MAX_COMMAND_BYTES + 1024))
         .with_state(ApiState { status, sender })
 }
 
-async fn get_status(State(state): State<ApiState>) -> Result<Json<Status>, ClientError> {
-    if state.sender.is_closed() {
-        return Err(ClientError::Unavailable);
+struct ApiError(StatusCode, Value);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(self.1)).into_response()
     }
-    trace!("node={} GET /api/status", state.status.borrow().node_id);
-    Ok(Json(state.status.borrow().clone()))
+}
+
+fn validation_error(location: &[&str], code: &str, message: &str) -> ApiError {
+    ApiError(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({ "detail": [{ "loc": location, "type": code, "msg": message }] }),
+    )
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LogQuery {
-    #[serde(default = "first_index")]
-    from: u64,
-    #[serde(default = "default_limit")]
-    limit: usize,
+struct KeyQuery {
+    key: Option<String>,
 }
 
-fn first_index() -> u64 {
-    1
-}
-fn default_limit() -> usize {
-    MAX_PAGE_ENTRIES
-}
-
-async fn get_logs(
+async fn get_query(
     State(state): State<ApiState>,
-    Query(query): Query<LogQuery>,
-) -> Result<Json<LogPage>, ClientError> {
-    if query.from == 0 || query.limit == 0 || query.limit > MAX_PAGE_ENTRIES {
-        return Err(ClientError::InvalidCommand);
+    query: Result<Query<KeyQuery>, QueryRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let location = ["query", "key"];
+    let Query(query) =
+        query.map_err(|error| validation_error(&location, "value_error", &error.body_text()))?;
+    let key = query
+        .key
+        .ok_or_else(|| validation_error(&location, "missing", "Field required"))?;
+    if key.is_empty() {
+        return Err(validation_error(
+            &location,
+            "string_too_short",
+            "Key must have at least 1 character",
+        ));
     }
-    trace!(
-        "node={} GET /api/logs from={} limit={}",
-        state.status.borrow().node_id,
-        query.from,
-        query.limit
-    );
-    timeout(CLIENT_TIMEOUT, async {
+    trace!("node={} GET /query", state.status.borrow().node_id);
+    let value = timeout(CLIENT_TIMEOUT, async {
         let (reply, receiver) = oneshot::channel();
         state
             .sender
-            .send(Inbound::ReadLog {
-                from: query.from,
-                limit: query.limit,
+            .send(Inbound::ReadKey {
+                key: key.clone(),
                 reply,
             })
             .await
             .map_err(|_| ClientError::Unavailable)?;
-        receiver
-            .await
-            .map(Json)
-            .map_err(|_| ClientError::Unavailable)
+        receiver.await.map_err(|_| ClientError::Unavailable)
     })
     .await
-    .map_err(|_| ClientError::Busy)?
+    .map_err(|_| ClientError::Busy)??;
+    Ok(Json(json!({ "key": key, "value": value })))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Command {
-    command: Value,
+async fn get_log(State(state): State<ApiState>) -> Result<Response, ApiError> {
+    trace!("node={} GET /log", state.status.borrow().node_id);
+    let commands = timeout(CLIENT_TIMEOUT, async {
+        let (reply, receiver) = oneshot::channel();
+        state
+            .sender
+            .send(Inbound::ReadCommands(reply))
+            .await
+            .map_err(|_| ClientError::Unavailable)?;
+        receiver.await.map_err(|_| ClientError::Unavailable)
+    })
+    .await
+    .map_err(|_| ClientError::Busy)??;
+    // The local suffix can contain commands from a different state machine.
+    let entries: Vec<_> = commands
+        .iter()
+        .filter_map(|command| KeyValueCommand::parse(command).ok())
+        .collect();
+    Ok(Json(entries).into_response())
 }
 
-async fn post_log(
+async fn post_query(
     State(state): State<ApiState>,
-    Json(body): Json<Command>,
-) -> Result<(StatusCode, Json<Proposal>), ClientError> {
-    if validate_command(&body.command).is_err() {
-        return Err(ClientError::InvalidCommand);
-    }
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(body) = body.map_err(|error| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            return ApiError(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({ "error": "payload_too_large" }),
+            );
+        }
+        validation_error(&["body"], "json_invalid", &error.body_text())
+    })?;
+    let KeyValueCommand { key, value } = KeyValueCommand::parse(&body).map_err(|error| {
+        let mut location = vec!["body"];
+        location.extend(error.field);
+        validation_error(&location, error.code, error.message)
+    })?;
+    let command = json!({ "key": key, "value": value });
+    validate_command(&command)
+        .map_err(|error| validation_error(&["body"], "value_error", &error.to_string()))?;
     timeout(CLIENT_TIMEOUT, async {
         let (reply, receiver) = oneshot::channel();
         state
             .sender
-            .send(Inbound::Propose(body.command, reply))
+            .send(Inbound::ProposeWrite(command.clone(), reply))
             .await
             .map_err(|_| ClientError::Unavailable)?;
-        let result = receiver.await.map_err(|_| ClientError::OutcomeUnknown)??;
-        Ok((StatusCode::CREATED, Json(result)))
+        receiver.await.map_err(|_| ClientError::OutcomeUnknown)?
     })
     .await
-    .map_err(|_| ClientError::OutcomeUnknown)?
+    .map_err(|_| ClientError::OutcomeUnknown)??;
+    Ok(Json(command))
 }
 
 impl IntoResponse for ClientError {
     fn into_response(self) -> Response {
-        let (status, body) = match self {
-            Self::NotLeader { leader_id } => (
+        ApiError::from(self).into_response()
+    }
+}
+
+impl From<ClientError> for ApiError {
+    fn from(error: ClientError) -> Self {
+        match error {
+            ClientError::NotLeader { leader_id } => Self(
                 StatusCode::CONFLICT,
                 json!({ "error": "not_leader", "leader_id": leader_id }),
             ),
-            Self::Busy => (StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "busy" })),
-            Self::InvalidCommand => (
-                StatusCode::BAD_REQUEST,
-                json!({ "error": "invalid_request" }),
-            ),
-            Self::Rejected(error) => (
-                StatusCode::BAD_REQUEST,
-                json!({
-                    "error": error.code, "message": error.message,
-                }),
-            ),
-            Self::Application {
+            ClientError::Busy => Self(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "busy" })),
+            ClientError::InvalidCommand => {
+                validation_error(&["body"], "value_error", "Invalid command")
+            }
+            ClientError::Rejected(error) => validation_error(&["body"], error.code, &error.message),
+            ClientError::Application {
                 index,
                 term,
                 error,
                 state,
-            } => (
+            } => Self(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 json!({
+                    "detail": [{ "loc": ["body"], "type": error.code, "msg": error.message }],
                     "error": error.code, "message": error.message, "index": index,
                     "term": term, "committed": true, "state": state,
                 }),
             ),
-            Self::OutcomeUnknown => (
+            ClientError::OutcomeUnknown => Self(
                 StatusCode::GATEWAY_TIMEOUT,
                 json!({ "error": "outcome_unknown", "message": "The entry may still commit; retrying can duplicate the command." }),
             ),
-            Self::Unavailable => (
+            ClientError::Unavailable => Self(
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({ "error": "unavailable" }),
             ),
-        };
-        (status, Json(body)).into_response()
+        }
     }
 }
 
@@ -198,65 +229,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status_includes_log_positions() {
-        let (app, _receiver) = app();
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/status")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let value = body(response).await;
-        assert_eq!(value["last_log_index"], 5);
-        assert_eq!(value["commit_index"], 4);
-        assert_eq!(value["last_applied"], 4);
-    }
-
-    #[tokio::test]
-    async fn log_query_is_bounded_and_passes_pagination_to_actor() {
-        for query in ["from=0", "limit=0", "limit=101", "from=wrong", "unknown=1"] {
-            let (app, _receiver) = app();
+    async fn query_requires_a_nonempty_key_and_returns_null_when_missing() {
+        let (app, mut receiver) = app();
+        for uri in ["/query", "/query?key="] {
             let response = app
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/api/logs?{query}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                body(response).await["detail"][0]["loc"],
+                json!(["query", "key"])
+            );
         }
-        let (app, mut receiver) = app();
         let call = tokio::spawn(
             app.oneshot(
                 Request::builder()
-                    .uri("/api/logs?from=3&limit=2")
+                    .uri("/query?key=a%2Bb%20c")
                     .body(Body::empty())
                     .unwrap(),
             ),
         );
-        let Inbound::ReadLog { from, limit, reply } = receiver.recv().await.unwrap() else {
+        let Inbound::ReadKey { key, reply } = receiver.recv().await.unwrap() else {
+            panic!("expected key lookup")
+        };
+        assert_eq!(key, "a+b c");
+        reply.send(None).unwrap();
+        let response = call.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body(response).await, json!({"key":"a+b c","value":null}));
+    }
+
+    #[tokio::test]
+    async fn log_returns_only_key_value_pairs_in_the_order_supplied_by_the_node() {
+        let (app, mut receiver) = app();
+        let call =
+            tokio::spawn(app.oneshot(Request::builder().uri("/log").body(Body::empty()).unwrap()));
+        let Inbound::ReadCommands(reply) = receiver.recv().await.unwrap() else {
             panic!("expected log query")
         };
-        assert_eq!((from, limit), (3, 2));
         reply
-            .send(LogPage {
-                node_id: 1,
-                current_term: 3,
-                commit_index: 4,
-                last_log_index: 5,
-                entries: vec![],
-                next_index: Some(5),
-            })
+            .send(vec![
+                json!({"key":"z","value":null,"extra":1}),
+                json!({"op":"inc"}),
+                json!({"key":"a","value":[true]}),
+            ])
             .unwrap();
         let response = call.await.unwrap().unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(body(response).await["next_index"], 5);
+        assert_eq!(
+            body(response).await,
+            json!([{"key":"z","value":null},{"key":"a","value":[true]}])
+        );
     }
 
     #[tokio::test]
@@ -266,16 +291,16 @@ mod tests {
             app.oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/logs")
+                    .uri("/query")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"command":null}"#))
+                    .body(Body::from(r#"{"key":"test","value":null}"#))
                     .unwrap(),
             ),
         );
-        let Inbound::Propose(command, reply) = receiver.recv().await.unwrap() else {
+        let Inbound::ProposeWrite(command, reply) = receiver.recv().await.unwrap() else {
             panic!("expected proposal")
         };
-        assert_eq!(command, Value::Null);
+        assert_eq!(command, json!({"key":"test","value":null}));
         reply
             .send(Err(ClientError::NotLeader { leader_id: Some(2) }))
             .unwrap();
@@ -293,13 +318,13 @@ mod tests {
             app.oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/logs")
+                    .uri("/query")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"command":"test"}"#))
+                    .body(Body::from(r#"{"key":"test","value":"example"}"#))
                     .unwrap(),
             ),
         );
-        let Inbound::Propose(_, reply) = receiver.recv().await.unwrap() else {
+        let Inbound::ProposeWrite(_, reply) = receiver.recv().await.unwrap() else {
             panic!("expected proposal")
         };
         let response = call.await.unwrap().unwrap();
@@ -315,7 +340,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/logs")
+                    .uri("/query")
                     .header("content-type", "application/json")
                     .body(Body::from("x".repeat(MAX_COMMAND_BYTES + 2048)))
                     .unwrap(),
@@ -328,7 +353,7 @@ mod tests {
         let response = app
             .oneshot(
                 Request::builder()
-                    .uri("/api/status")
+                    .uri("/query?key=example")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -338,34 +363,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn successful_proposal_includes_the_application_state() {
+    async fn successful_proposal_echoes_the_pair_and_accepts_empty_keys_and_extra_fields() {
         let (app, mut receiver) = app();
         let call = tokio::spawn(
             app.oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/logs")
+                    .uri("/query")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"command":{"op":"inc"}}"#))
+                    .body(Body::from(
+                        r#"{"key":"","value":{"nested":true},"extra":1}"#,
+                    ))
                     .unwrap(),
             ),
         );
-        let Inbound::Propose(_, reply) = receiver.recv().await.unwrap() else {
+        let Inbound::ProposeWrite(command, reply) = receiver.recv().await.unwrap() else {
             panic!("expected proposal")
         };
-        reply
-            .send(Ok(Proposal {
-                index: 6,
-                term: 3,
-                state: json!({"value":7}),
-            }))
-            .unwrap();
+        let expected = json!({"key":"","value":{"nested":true}});
+        assert_eq!(command, expected);
+        reply.send(Ok(())).unwrap();
         let response = call.await.unwrap().unwrap();
-        assert_eq!(response.status(), StatusCode::CREATED);
-        assert_eq!(
-            body(response).await,
-            json!({"index":6, "term":3, "state":{"value":7}})
-        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body(response).await, expected);
+    }
+
+    #[tokio::test]
+    async fn invalid_post_requests_return_structured_validation_errors() {
+        let (app, mut receiver) = app();
+        for (input, location) in [
+            ("{", json!(["body"])),
+            ("[]", json!(["body"])),
+            (r#"{"value":1}"#, json!(["body", "key"])),
+            (r#"{"key":42,"value":null}"#, json!(["body", "key"])),
+            (r#"{"key":"test"}"#, json!(["body", "value"])),
+            (r#"{"key":"test","value":true}"#, json!(["body", "value"])),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/query")
+                        .header("content-type", "application/json")
+                        .body(Body::from(input))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let error = &body(response).await["detail"][0];
+            assert_eq!(error["loc"], location);
+            assert!(error["type"].is_string());
+            assert!(error["msg"].is_string());
+        }
+        assert!(receiver.try_recv().is_err());
     }
 
     #[tokio::test]

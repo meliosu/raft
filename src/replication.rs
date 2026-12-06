@@ -340,6 +340,12 @@ impl ReplicatedLog {
             .and_then(|i| self.entries.get(i))
     }
 
+    pub(crate) fn commands(&self) -> impl Iterator<Item = &Value> {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.command.as_ref())
+    }
+
     pub fn last_index_of_term(&self, term: u64) -> Option<u64> {
         // Terms are nondecreasing, so even a very long conflicting term takes
         // logarithmic work rather than scanning the entire retained log.

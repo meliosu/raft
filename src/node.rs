@@ -26,7 +26,7 @@ use crate::{
         election_client::ElectionClient,
     },
     replication::{Entry, MAX_PAGE_ENTRIES, MAX_RPC_BYTES, ReplicatedLog, validate_command},
-    state_machine::{CommandError, Counter, StateMachine},
+    state_machine::{CommandError, KeyValueStore, StateMachine},
     storage::{HardState, Storage},
 };
 
@@ -87,6 +87,13 @@ pub enum Inbound {
         oneshot::Sender<Result<AppendEntriesResponse, RpcStatus>>,
     ),
     Propose(Value, oneshot::Sender<Result<Proposal, ClientError>>),
+    /// Wait for application without taking a full state snapshot on success.
+    ProposeWrite(Value, oneshot::Sender<Result<(), ClientError>>),
+    ReadKey {
+        key: String,
+        reply: oneshot::Sender<Option<Value>>,
+    },
+    ReadCommands(oneshot::Sender<Vec<Value>>),
     ReadLog {
         from: u64,
         limit: usize,
@@ -123,7 +130,32 @@ struct Progress {
 
 struct Pending {
     term: u64,
-    reply: oneshot::Sender<Result<Proposal, ClientError>>,
+    reply: ProposalReply,
+}
+
+enum ProposalReply {
+    Snapshot(oneshot::Sender<Result<Proposal, ClientError>>),
+    Acknowledgment(oneshot::Sender<Result<(), ClientError>>),
+}
+
+impl ProposalReply {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Snapshot(reply) => reply.is_closed(),
+            Self::Acknowledgment(reply) => reply.is_closed(),
+        }
+    }
+
+    fn fail(self, error: ClientError) {
+        match self {
+            Self::Snapshot(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Acknowledgment(reply) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
 }
 
 pub struct Node {
@@ -153,7 +185,7 @@ impl Node {
     pub async fn new(
         config: Config,
     ) -> Result<(Self, mpsc::Sender<Inbound>, watch::Receiver<Status>)> {
-        Self::with_state_machine(config, Box::<Counter>::default()).await
+        Self::with_state_machine(config, Box::<KeyValueStore>::default()).await
     }
 
     /// Start with empty, volatile state and never access the data directory.
@@ -162,7 +194,7 @@ impl Node {
     pub async fn new_in_memory(
         config: Config,
     ) -> Result<(Self, mpsc::Sender<Inbound>, watch::Receiver<Status>)> {
-        Self::in_memory_with_state_machine(config, Box::<Counter>::default()).await
+        Self::in_memory_with_state_machine(config, Box::<KeyValueStore>::default()).await
     }
 
     /// Start a durable node with a fresh, application-provided state machine.
@@ -437,36 +469,21 @@ impl Node {
                 let _ = reply.send(Ok(plan.response));
             }
             Inbound::Propose(command, reply) => {
-                if reply.is_closed() {
-                    return Ok(());
-                }
-                if self.election.role != Role::Leader {
-                    let _ = reply.send(Err(ClientError::NotLeader {
-                        leader_id: self.election.leader_id,
-                    }));
-                } else if self.pending.len() >= MAX_PENDING {
-                    let _ = reply.send(Err(ClientError::Busy));
-                } else if validate_command(&command).is_err() {
-                    let _ = reply.send(Err(ClientError::InvalidCommand));
-                } else if let Err(error) = self.state_machine.validate(&command) {
-                    let _ = reply.send(Err(ClientError::Rejected(error)));
-                } else {
-                    let index = self
-                        .log
-                        .last_index()
-                        .checked_add(1)
-                        .filter(|i| *i < u64::MAX)
-                        .context("log index exhausted")?;
-                    let term = self.election.hard.current_term;
-                    self.replace_log_suffix(
-                        index,
-                        vec![Entry {
-                            term,
-                            command: Some(command),
-                        }],
-                    )
+                self.propose(command, ProposalReply::Snapshot(reply))
                     .await?;
-                    self.pending.insert(index, Pending { term, reply });
+            }
+            Inbound::ProposeWrite(command, reply) => {
+                self.propose(command, ProposalReply::Acknowledgment(reply))
+                    .await?;
+            }
+            Inbound::ReadKey { key, reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.state_machine.get(&key).cloned());
+                }
+            }
+            Inbound::ReadCommands(reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.log.commands().cloned().collect());
                 }
             }
             Inbound::ReadLog { from, limit, reply } => {
@@ -500,6 +517,41 @@ impl Node {
                     next_index: (end < self.log.last_index()).then_some(end + 1),
                 });
             }
+        }
+        Ok(())
+    }
+
+    async fn propose(&mut self, command: Value, reply: ProposalReply) -> Result<()> {
+        if reply.is_closed() {
+            return Ok(());
+        }
+        if self.election.role != Role::Leader {
+            reply.fail(ClientError::NotLeader {
+                leader_id: self.election.leader_id,
+            });
+        } else if self.pending.len() >= MAX_PENDING {
+            reply.fail(ClientError::Busy);
+        } else if validate_command(&command).is_err() {
+            reply.fail(ClientError::InvalidCommand);
+        } else if let Err(error) = self.state_machine.validate(&command) {
+            reply.fail(ClientError::Rejected(error));
+        } else {
+            let index = self
+                .log
+                .last_index()
+                .checked_add(1)
+                .filter(|i| *i < u64::MAX)
+                .context("log index exhausted")?;
+            let term = self.election.hard.current_term;
+            self.replace_log_suffix(
+                index,
+                vec![Entry {
+                    term,
+                    command: Some(command),
+                }],
+            )
+            .await?;
+            self.pending.insert(index, Pending { term, reply });
         }
         Ok(())
     }
@@ -694,25 +746,28 @@ impl Node {
                     continue;
                 }
                 if pending.term != entry.term || entry.command.is_none() {
-                    let _ = pending.reply.send(Err(ClientError::OutcomeUnknown));
+                    pending.reply.fail(ClientError::OutcomeUnknown);
                     continue;
                 }
-                // Capture now, not after applying later entries in this batch.
-                let state = self.state_machine.state();
-                let response = match result {
-                    Ok(()) => Ok(Proposal {
-                        index,
-                        term: entry.term,
-                        state,
-                    }),
-                    Err(error) => Err(ClientError::Application {
+                // Capture requested snapshots before applying later entries in this batch.
+                match (pending.reply, result) {
+                    (ProposalReply::Acknowledgment(reply), Ok(())) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    (ProposalReply::Snapshot(reply), Ok(())) => {
+                        let _ = reply.send(Ok(Proposal {
+                            index,
+                            term: entry.term,
+                            state: self.state_machine.state(),
+                        }));
+                    }
+                    (reply, Err(error)) => reply.fail(ClientError::Application {
                         index,
                         term: entry.term,
                         error,
-                        state,
+                        state: self.state_machine.state(),
                     }),
-                };
-                let _ = pending.reply.send(response);
+                }
             }
         }
         Ok(())
@@ -729,7 +784,7 @@ impl Node {
                 && (self.election.role != Role::Leader
                     || pending.term != self.election.hard.current_term)
             {
-                let _ = pending.reply.send(Err(ClientError::OutcomeUnknown));
+                pending.reply.fail(ClientError::OutcomeUnknown);
             } else {
                 self.pending.insert(index, pending);
             }
@@ -825,7 +880,7 @@ impl Node {
         }
         self.calls.abort_all();
         for (_, pending) in self.pending {
-            let _ = pending.reply.send(Err(ClientError::OutcomeUnknown));
+            pending.reply.fail(ClientError::OutcomeUnknown);
         }
         info!("node={} Raft task stopped", self.config.id());
         Ok(())
@@ -835,7 +890,7 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Peer;
+    use crate::{config::Peer, state_machine::Counter};
     use serde_json::json;
     use tempfile::{TempDir, tempdir};
 
@@ -882,9 +937,12 @@ mod tests {
 
     async fn counter_node(count: u64) -> (TempDir, Node, watch::Receiver<Status>) {
         let dir = tempdir().unwrap();
-        let (node, _, status) = Node::new_in_memory(config(count, dir.path().into()))
-            .await
-            .unwrap();
+        let (node, _, status) = Node::in_memory_with_state_machine(
+            config(count, dir.path().into()),
+            Box::<Counter>::default(),
+        )
+        .await
+        .unwrap();
         (dir, node, status)
     }
 
@@ -1312,7 +1370,7 @@ mod tests {
         let (mut node, _, _) = Node::new_in_memory(config(1, path.clone())).await.unwrap();
         become_leader(&mut node).await;
         let (tx, rx) = oneshot::channel();
-        node.handle_inbound(Inbound::Propose(json!({"op":"inc"}), tx))
+        node.handle_inbound(Inbound::Propose(json!({"key":"test","value":1}), tx))
             .await
             .unwrap();
         node.maintain().await.unwrap();
@@ -1508,7 +1566,9 @@ mod tests {
     async fn durable_restart_replays_only_the_prefix_proven_committed() {
         let dir = tempdir().unwrap();
         let config = config(3, dir.path().into());
-        let (mut node, _, _) = Node::new(config.clone()).await.unwrap();
+        let (mut node, _, _) = Node::with_state_machine(config.clone(), Box::<Counter>::default())
+            .await
+            .unwrap();
         append(
             &mut node,
             AppendEntriesRequest {
@@ -1532,7 +1592,9 @@ mod tests {
         .await;
         assert_eq!(node.state_machine.state(), json!({"value":2}));
         drop(node);
-        let (mut node, _, _) = Node::new(config).await.unwrap();
+        let (mut node, _, _) = Node::with_state_machine(config, Box::<Counter>::default())
+            .await
+            .unwrap();
         node.maintain().await.unwrap();
         assert_eq!(node.last_applied, 0);
         assert_eq!(node.state_machine.state(), json!({"value":0}));
@@ -1722,7 +1784,7 @@ mod tests {
             1,
             vec![Entry {
                 term: 1,
-                command: Some(json!({"op":"inc"})),
+                command: Some(json!({"key":"inherited","value":null})),
             }],
         )
         .await
@@ -1730,10 +1792,10 @@ mod tests {
         drop(node);
         let (mut node, _, status) = Node::new(config).await.unwrap();
         assert_eq!(node.last_applied, 0);
-        assert_eq!(node.state_machine.state(), json!({"value":0}));
+        assert_eq!(node.state_machine.get("inherited"), None);
         become_leader(&mut node).await;
         assert_eq!(node.election.hard.current_term, 2);
         assert_eq!(status.borrow().last_applied, 2);
-        assert_eq!(node.state_machine.state(), json!({"value":1}));
+        assert_eq!(node.state_machine.get("inherited"), Some(&Value::Null));
     }
 }

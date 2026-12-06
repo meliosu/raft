@@ -79,29 +79,31 @@ fn in_memory_binary_reads_config_and_commits_without_a_state_directory() {
             .unwrap(),
     );
     let deadline = Instant::now() + Duration::from_secs(10);
+    let payload = r#"{"key":"example","value":{"ok":true}}"#;
+    let expected: Value = serde_json::from_str(payload).unwrap();
     loop {
         assert!(
             child.0.try_wait().unwrap().is_none(),
             "node exited before becoming leader"
         );
-        if let Ok((200, status)) = request(address, "GET", "/api/status", "")
-            && status["role"] == "leader"
-            && status["commit_index"] == 1
-        {
-            break;
+        if let Ok((status, response)) = request(address, "POST", "/query", payload) {
+            if status == 200 {
+                assert_eq!(response, expected);
+                break;
+            }
+            assert_eq!(status, 409);
         }
         assert!(Instant::now() < deadline, "node did not become leader");
         sleep(Duration::from_millis(10));
     }
-    let (status, proposal) =
-        request(address, "POST", "/api/logs", r#"{"command":{"op":"inc"}}"#).unwrap();
-    assert_eq!(status, 201);
-    assert_eq!(proposal["index"], 2);
-    assert_eq!(proposal["state"], json!({"value":1}));
-    let (status, logs) = request(address, "GET", "/api/logs", "").unwrap();
-    assert_eq!(status, 200);
-    assert_eq!(logs["entries"][1]["command"], json!({"op":"inc"}));
-    assert_eq!(logs["entries"][1]["committed"], true);
+    assert_eq!(
+        request(address, "GET", "/query?key=example", "").unwrap(),
+        (200, expected.clone())
+    );
+    assert_eq!(
+        request(address, "GET", "/log", "").unwrap(),
+        (200, json!([expected]))
+    );
     drop(child);
     assert!(!state.exists());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1); // config only

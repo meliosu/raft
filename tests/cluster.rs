@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::Result;
 use axum::{
+    Router,
     body::{Body, to_bytes},
     http::{Request as HttpRequest, StatusCode},
 };
@@ -35,6 +36,25 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status as RpcStatus};
 use tower::ServiceExt;
+
+async fn request(
+    app: Router,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let request = HttpRequest::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(body.map_or_else(Body::empty, |value| Body::from(value.to_string())))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let json =
+        serde_json::from_slice(&to_bytes(response.into_body(), 16 * 1024).await.unwrap()).unwrap();
+    (status, json)
+}
 
 // Cut links between two groups while all nodes and their timers keep running.
 struct PartitionableService {
@@ -196,6 +216,11 @@ impl Cluster {
         self.running[i].as_ref().unwrap().sender.clone()
     }
 
+    fn api(&self, i: usize) -> Router {
+        let running = self.running[i].as_ref().unwrap();
+        raft::api::router(running.status.clone(), running.sender.clone())
+    }
+
     async fn leader(&self) -> usize {
         self.leader_at_least(0).await
     }
@@ -297,9 +322,11 @@ async fn replicates_batches_catches_up_offline_follower_and_recovers_cluster() {
     cluster.stop(lagging).await;
     let mut last = 0;
     // More than a single count-bounded batch.
-    for n in 0..70 {
-        let proposal = cluster.propose(leader, json!({"op":"inc"})).await;
-        assert_eq!(proposal.state, json!({"value":n + 1}));
+    for n in 1..=70 {
+        let proposal = cluster
+            .propose(leader, json!({"key":"count","value":n}))
+            .await;
+        assert_eq!(proposal.state, json!({"count":n}));
         last = proposal.index;
     }
     let expected = serde_json::to_value(cluster.logs(leader).await.entries).unwrap();
@@ -317,8 +344,9 @@ async fn replicates_batches_catches_up_offline_follower_and_recovers_cluster() {
         cluster.start(i).await;
     }
     let new_leader = cluster.leader().await;
-    let proposal = cluster.propose(new_leader, json!({"op":"inc"})).await;
-    assert_eq!(proposal.state, json!({"value":71}));
+    let command = json!({"key":"after_restart","value":"ok"});
+    let proposal = cluster.propose(new_leader, command.clone()).await;
+    assert_eq!(proposal.state, json!({"count":70,"after_restart":"ok"}));
     cluster.caught_up(proposal.index).await;
     for i in 0..3 {
         let page = cluster.logs(i).await;
@@ -328,7 +356,11 @@ async fn replicates_batches_catches_up_offline_follower_and_recovers_cluster() {
         );
         assert_eq!(
             page.entries[(proposal.index - 1) as usize].command,
-            Some(json!({"op":"inc"}))
+            Some(command.clone())
+        );
+        assert_eq!(
+            request(cluster.api(i), "GET", "/query?key=count", None).await,
+            (StatusCode::OK, json!({"key":"count","value":70}))
         );
     }
     cluster.shutdown().await;
@@ -347,7 +379,8 @@ async fn in_memory_cluster_replicates_and_heals_partitions_without_state_files()
 async fn check_partition_recovery(in_memory: bool) {
     let mut cluster = Cluster::with_memory(3, in_memory).await;
     let old = cluster.leader().await;
-    let base = cluster.propose(old, json!({"op":"inc"})).await;
+    let base_command = json!({"key":"value","value":1});
+    let base = cluster.propose(old, base_command.clone()).await;
     assert_eq!(base.state, json!({"value":1}));
     cluster.caught_up(base.index).await;
     let old_term = cluster.running[old]
@@ -358,9 +391,10 @@ async fn check_partition_recovery(in_memory: bool) {
         .current_term;
     cluster.partition.store(1 << (old + 1), Ordering::SeqCst);
     let (reply, mut receiver) = oneshot::channel();
+    let uncommitted = json!({"key":"discarded","value":7});
     cluster
         .sender(old)
-        .send(Inbound::Propose(json!({"op":"dec"}), reply))
+        .send(Inbound::Propose(uncommitted.clone(), reply))
         .await
         .unwrap();
     let page = cluster.logs(old).await;
@@ -370,10 +404,22 @@ async fn check_partition_recovery(in_memory: bool) {
         receiver.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
+    assert_eq!(
+        request(cluster.api(old), "GET", "/log", None).await,
+        (StatusCode::OK, json!([base_command, uncommitted]))
+    );
+    assert_eq!(
+        request(cluster.api(old), "GET", "/query?key=discarded", None).await,
+        (StatusCode::OK, json!({"key":"discarded","value":null}))
+    );
     let leader = cluster.leader_at_least(old_term + 1).await;
-    let inherited = cluster.propose(leader, json!({"op":"inc"})).await;
+    let inherited = cluster
+        .propose(leader, json!({"key":"value","value":2}))
+        .await;
     assert_eq!(inherited.state, json!({"value":2}));
-    let committed = cluster.propose(leader, json!({"op":"reset"})).await;
+    let committed = cluster
+        .propose(leader, json!({"key":"value","value":0}))
+        .await;
     assert_eq!(committed.state, json!({"value":0}));
     assert!(matches!(
         receiver.try_recv(),
@@ -394,13 +440,13 @@ async fn check_partition_recovery(in_memory: bool) {
         assert_eq!(serde_json::to_value(&page.entries).unwrap(), expected);
         assert_eq!(
             page.entries[(base.index - 1) as usize].command,
-            Some(json!({"op":"inc"}))
+            Some(base_command.clone())
         );
         assert!(
             !page
                 .entries
                 .iter()
-                .any(|entry| entry.command == Some(json!({"op":"dec"})))
+                .any(|entry| entry.command.as_ref() == Some(&uncommitted))
         );
     }
     cluster.shutdown().await;
@@ -410,125 +456,84 @@ async fn check_partition_recovery(in_memory: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rest_proposals_and_paginated_inspection_on_every_node() {
+async fn rest_writes_and_local_reads_on_every_node() {
     let mut cluster = Cluster::new(3).await;
     let leader = cluster.leader().await;
-    let running = cluster.running[leader].as_ref().unwrap();
-    let app = raft::api::router(running.status.clone(), running.sender.clone());
-    let response = app
-        .clone()
-        .oneshot(
-            HttpRequest::builder()
-                .method("POST")
-                .uri("/api/logs")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"command":{"op":"inc"}}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let proposal: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
-    let index = proposal["index"].as_u64().unwrap();
-    assert_eq!(proposal["state"], json!({"value":1}));
+    let first = json!({"key":"test","value":[1,true]});
+    let second = json!({"key":"test","value":{"updated":true}});
+    for pair in [&first, &second] {
+        assert_eq!(
+            request(cluster.api(leader), "POST", "/query", Some(pair.clone())).await,
+            (StatusCode::OK, pair.clone())
+        );
+    }
+    let index = cluster.logs(leader).await.last_log_index;
+    let (status, _) = request(
+        cluster.api(leader),
+        "POST",
+        "/query",
+        Some(json!({"key":"test","value":false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     cluster.caught_up(index).await;
 
-    for command in [
-        Value::Null,
-        json!({"op":"other"}),
-        json!({"op":"inc","amount":2}),
-    ] {
-        let response = app
-            .clone()
-            .oneshot(
-                HttpRequest::builder()
-                    .method("POST")
-                    .uri("/api/logs")
-                    .header("content-type", "application/json")
-                    .body(Body::from(json!({"command":command}).to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    }
-    assert_eq!(cluster.logs(leader).await.last_log_index, index);
-
     for i in 0..3 {
-        let running = cluster.running[i].as_ref().unwrap();
-        let app = raft::api::router(running.status.clone(), running.sender.clone());
-        let response = app
-            .clone()
-            .oneshot(
-                HttpRequest::builder()
-                    .uri(format!("/api/logs?from={index}&limit=1"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let page: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
-        assert_eq!(page["node_id"], i as u64 + 1);
-        assert_eq!(page["entries"][0]["index"], index);
-        assert_eq!(page["entries"][0]["command"], json!({"op": "inc"}));
-        assert_eq!(page["entries"][0]["committed"], true);
+        assert_eq!(
+            request(cluster.api(i), "GET", "/log", None).await,
+            (StatusCode::OK, json!([first, second]))
+        );
+        assert_eq!(
+            request(cluster.api(i), "GET", "/query?key=test", None).await,
+            (StatusCode::OK, second.clone())
+        );
         if i != leader {
-            let response = app
-                .oneshot(
-                    HttpRequest::builder()
-                        .method("POST")
-                        .uri("/api/logs")
-                        .header("content-type", "application/json")
-                        .body(Body::from(r#"{"command":null}"#))
-                        .unwrap(),
+            assert_eq!(
+                request(cluster.api(i), "POST", "/query", Some(first.clone())).await,
+                (
+                    StatusCode::CONFLICT,
+                    json!({"error":"not_leader","leader_id":leader + 1})
                 )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::CONFLICT);
+            );
         }
     }
     cluster.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_rest_requests_return_state_at_their_own_log_positions() {
+async fn concurrent_rest_writes_are_all_visible_in_the_unpaginated_log() {
     let mut cluster = Cluster::with_memory(3, true).await;
     let leader = cluster.leader().await;
-    let running = cluster.running[leader].as_ref().unwrap();
-    let app = raft::api::router(running.status.clone(), running.sender.clone());
     let mut requests = JoinSet::new();
-    for _ in 0..40 {
-        let app = app.clone();
+    let count = 105;
+    for n in 0..count {
+        let app = cluster.api(leader);
         requests.spawn(async move {
-            let response = app
-                .oneshot(
-                    HttpRequest::builder()
-                        .method("POST")
-                        .uri("/api/logs")
-                        .header("content-type", "application/json")
-                        .body(Body::from(r#"{"command":{"op":"inc"}}"#))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::CREATED);
-            serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 4096).await.unwrap())
-                .unwrap()
+            let pair = json!({"key":"test","value":n});
+            assert_eq!(
+                request(app, "POST", "/query", Some(pair.clone())).await,
+                (StatusCode::OK, pair)
+            );
         });
     }
-    let mut results = Vec::new();
     while let Some(result) = requests.join_next().await {
-        results.push(result.unwrap());
+        result.unwrap();
     }
-    results.sort_by_key(|result| result["index"].as_u64().unwrap());
-    for (offset, result) in results.iter().enumerate() {
-        assert_eq!(result["state"], json!({"value":offset + 1}));
-    }
-    cluster
-        .caught_up(results.last().unwrap()["index"].as_u64().unwrap())
-        .await;
+    let index = cluster.logs(leader).await.last_log_index;
+    cluster.caught_up(index).await;
+    let (status, entries) = request(cluster.api(leader), "GET", "/log", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = entries.as_array().unwrap();
+    let mut values: Vec<_> = entries
+        .iter()
+        .map(|pair| pair["value"].as_u64().unwrap())
+        .collect();
+    values.sort_unstable();
+    assert_eq!(values, (0..count).collect::<Vec<_>>());
+    let follower = (leader + 1) % 3;
+    assert_eq!(
+        request(cluster.api(follower), "GET", "/query?key=test", None).await,
+        (StatusCode::OK, entries.last().unwrap().clone())
+    );
     cluster.shutdown().await;
 }

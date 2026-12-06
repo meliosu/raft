@@ -1,8 +1,8 @@
 //! Deterministic application state, separate from Raft's log and transport.
 use std::fmt;
 
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandError {
@@ -41,6 +41,87 @@ pub trait StateMachine: Send {
 
     /// An owned snapshot, taken only when a client needs its application result.
     fn state(&self) -> Value;
+
+    /// Optional lookup in the locally applied state.
+    fn get(&self, _key: &str) -> Option<&Value> {
+        None
+    }
+}
+
+/// A JSON key-value store. Applying a write replaces the previous value.
+#[derive(Default)]
+pub struct KeyValueStore {
+    values: Map<String, Value>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct KeyValueCommand<'a> {
+    pub key: &'a str,
+    pub value: &'a Value,
+}
+
+pub(crate) struct KeyValueValidationError {
+    pub field: Option<&'static str>,
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
+impl<'a> KeyValueCommand<'a> {
+    pub fn parse(command: &'a Value) -> Result<Self, KeyValueValidationError> {
+        let fields = command.as_object().ok_or(KeyValueValidationError {
+            field: None,
+            code: "object_type",
+            message: "Input must be an object",
+        })?;
+        let required = |field| {
+            fields.get(field).ok_or(KeyValueValidationError {
+                field: Some(field),
+                code: "missing",
+                message: "Field required",
+            })
+        };
+        let key = required("key")?.as_str().ok_or(KeyValueValidationError {
+            field: Some("key"),
+            code: "string_type",
+            message: "Key must be a string",
+        })?;
+        let value = required("value")?;
+        if value.is_boolean() {
+            return Err(KeyValueValidationError {
+                field: Some("value"),
+                code: "value_error",
+                message: "Value must be a string, number, array, object, or null",
+            });
+        }
+        Ok(Self { key, value })
+    }
+}
+
+impl From<KeyValueValidationError> for CommandError {
+    fn from(error: KeyValueValidationError) -> Self {
+        Self::new("invalid_command", error.message)
+    }
+}
+
+impl StateMachine for KeyValueStore {
+    fn validate(&self, command: &Value) -> Result<(), CommandError> {
+        KeyValueCommand::parse(command)?;
+        Ok(())
+    }
+
+    fn apply(&mut self, command: &Value) -> Result<(), CommandError> {
+        let KeyValueCommand { key, value } = KeyValueCommand::parse(command)?;
+        self.values.insert(key.to_owned(), value.clone());
+        Ok(())
+    }
+
+    fn state(&self) -> Value {
+        Value::Object(self.values.clone())
+    }
+
+    fn get(&self, key: &str) -> Option<&Value> {
+        self.values.get(key)
+    }
 }
 
 /// The example machine. Negative values are allowed; reset always sets zero.

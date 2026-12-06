@@ -37,7 +37,7 @@ services:
       - 50051
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "2", "http://127.0.0.1:8080/api/status"]
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "2", "http://127.0.0.1:8080/query?key=_health"]
       interval: 5s
       timeout: 3s
       start_period: 10s
