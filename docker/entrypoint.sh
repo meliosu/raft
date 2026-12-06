@@ -10,6 +10,14 @@ if [[ ! $count =~ ^[1-9][0-9]*$ ]] || (( ${#count} > 4 || count > 1000 )); then
     echo "Invalid NODE_COUNT" >&2
     exit 1
 fi
+case ${SYNCHRONOUS_COMMIT:-true} in
+    true|1) ;;
+    false|0) set -- "$@" --asynchronous-commit ;;
+    *)
+        echo "Invalid SYNCHRONOUS_COMMIT: expected true or false (1 or 0)" >&2
+        exit 1
+        ;;
+esac
 
 # Compose has no replica-index environment variable. Match our container IP to
 # the DNS names Compose assigns: <project>-raft-<index>. No Docker socket needed.

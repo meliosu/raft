@@ -27,6 +27,7 @@ services:
       NODE_NAME_PREFIX: ${COMPOSE_PROJECT_NAME:-raft}-raft
       RUST_LOG: ${RUST_LOG:-info}
       IN_MEMORY: ${IN_MEMORY:-}
+      SYNCHRONOUS_COMMIT: ${SYNCHRONOUS_COMMIT:-true}
     volumes:
       - config:/config:ro
       - state:/data

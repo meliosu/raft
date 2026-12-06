@@ -152,6 +152,8 @@ mod tests {
         let mut log = log(&vec![1; MAX_BATCH_ENTRIES + 10]);
         assert_eq!(log.batch(1).len(), MAX_BATCH_ENTRIES);
         assert!(log.batch(log.last_index() + 1).is_empty());
+        assert_eq!(log.batch_through(2, 3).len(), 2);
+        assert!(log.batch_through(4, 3).is_empty());
         let command = json!("x".repeat(MAX_COMMAND_BYTES - 2));
         log.replace(
             1,
@@ -369,9 +371,13 @@ impl ReplicatedLog {
     }
 
     pub fn batch(&self, from: u64) -> Vec<LogEntry> {
+        self.batch_through(from, self.last_index())
+    }
+
+    pub(crate) fn batch_through(&self, from: u64, through: u64) -> Vec<LogEntry> {
         let mut bytes = 0;
         let mut batch = Vec::new();
-        for index in from..=self.last_index() {
+        for index in from..=through.min(self.last_index()) {
             let entry = self.entry(index).unwrap().wire();
             let size = prost::Message::encoded_len(&entry) + 8;
             if batch.len() == MAX_BATCH_ENTRIES || bytes + size > MAX_BATCH_BYTES {

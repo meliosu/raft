@@ -23,6 +23,9 @@ struct Args {
     /// Keep Raft state only in memory; unsafe to restart an existing member.
     #[arg(long)]
     in_memory: bool,
+    /// Batch client entries until the next heartbeat; clients still wait for commit.
+    #[arg(long)]
+    asynchronous_commit: bool,
 }
 
 #[tokio::main]
@@ -48,6 +51,7 @@ async fn run() -> Result<()> {
     if let Some(dir) = args.data_dir {
         config.data_dir = dir;
     }
+    config.asynchronous_commit = args.asynchronous_commit;
     config.validate()?;
     let grpc_listener = TcpListener::bind(config.grpc_bind)
         .await
@@ -141,6 +145,16 @@ mod tests {
     #[test]
     fn disk_persistence_is_the_default() {
         assert!(!Args::try_parse_from(["raft"]).unwrap().in_memory);
+    }
+
+    #[test]
+    fn synchronous_commit_is_the_default() {
+        assert!(!Args::try_parse_from(["raft"]).unwrap().asynchronous_commit);
+        assert!(
+            Args::try_parse_from(["raft", "--asynchronous-commit"])
+                .unwrap()
+                .asynchronous_commit
+        );
     }
 
     #[test]

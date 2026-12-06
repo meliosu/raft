@@ -23,6 +23,8 @@ pub struct Config {
     pub grpc_bind: SocketAddr,
     pub http_bind: SocketAddr,
     pub data_dir: PathBuf,
+    #[serde(skip)]
+    pub asynchronous_commit: bool,
     pub nodes: Vec<Peer>,
     pub heartbeat_interval_ms: u64,
     pub election_timeout_min_ms: u64,
@@ -37,6 +39,7 @@ impl Default for Config {
             grpc_bind: "0.0.0.0:50051".parse().unwrap(),
             http_bind: "0.0.0.0:8080".parse().unwrap(),
             data_dir: "data".into(),
+            asynchronous_commit: false,
             nodes: Vec::new(),
             heartbeat_interval_ms: 150,
             election_timeout_min_ms: 750,

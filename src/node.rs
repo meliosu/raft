@@ -142,6 +142,8 @@ pub struct Node {
     unreachable: HashSet<u64>,
     calls: JoinSet<Completion>,
     next_heartbeat: Instant,
+    // The local log can extend past the last entry released for replication.
+    replication_index: u64,
     leader_term: Option<u64>,
     progress: HashMap<u64, Progress>,
     pending: BTreeMap<u64, Pending>,
@@ -240,6 +242,7 @@ impl Node {
                 unreachable: HashSet::new(),
                 calls: JoinSet::new(),
                 next_heartbeat: Instant::now(),
+                replication_index: 0,
                 leader_term: None,
                 progress: HashMap::new(),
                 pending: BTreeMap::new(),
@@ -581,18 +584,29 @@ impl Node {
 
     /// Keep state transitions, client replies, status, and replication in order.
     async fn maintain(&mut self) -> Result<()> {
-        if self.election.role == Role::Leader {
+        let heartbeat = if self.election.role == Role::Leader {
             self.initialize_leader().await?;
+            let now = Instant::now();
+            let heartbeat = now >= self.next_heartbeat;
+            if heartbeat {
+                self.next_heartbeat =
+                    now + Duration::from_millis(self.config.heartbeat_interval_ms);
+            }
+            if heartbeat || !self.config.asynchronous_commit {
+                self.replication_index = self.log.last_index();
+            }
             self.advance_commit();
+            heartbeat
         } else {
             self.leader_term = None;
             self.progress.clear();
-        }
+            false
+        };
         self.apply_committed()?;
         self.resolve_proposals();
         self.publish_status();
         if self.election.role == Role::Leader {
-            self.replicate()?;
+            self.replicate(heartbeat)?;
         }
         Ok(())
     }
@@ -639,7 +653,7 @@ impl Node {
 
     fn advance_commit(&mut self) {
         let mut matched: Vec<_> = self.progress.values().map(|p| p.match_index).collect();
-        matched.push(self.log.last_index());
+        matched.push(self.replication_index);
         matched.sort_unstable();
         let majority = matched.len() / 2 + 1;
         let candidate = matched[matched.len() - majority];
@@ -743,14 +757,10 @@ impl Node {
         }
     }
 
-    /// Empty RPC successes must not cause an empty-RPC loop. Send only for new
-    /// entries, new commit knowledge, or a heartbeat timer expiration.
-    fn replicate(&mut self) -> Result<()> {
+    /// Empty RPC successes must not cause an empty-RPC loop. Send only for
+    /// released entries, new commit knowledge, or a heartbeat timer expiration.
+    fn replicate(&mut self, heartbeat: bool) -> Result<()> {
         let now = Instant::now();
-        let heartbeat = now >= self.next_heartbeat;
-        if heartbeat {
-            self.next_heartbeat = now + Duration::from_millis(self.config.heartbeat_interval_ms);
-        }
         let peers: Vec<_> = self.progress.keys().copied().collect();
         for peer in peers {
             let progress = &self.progress[&peer];
@@ -758,22 +768,24 @@ impl Node {
                 continue;
             }
             if !heartbeat
-                && progress.next_index > self.log.last_index()
+                && progress.next_index > self.replication_index
                 && progress.ack_commit >= self.log.commit_index
             {
                 continue;
             }
             let prev_log_index = progress.next_index - 1;
             ensure!(
-                prev_log_index <= self.log.last_index(),
-                "replication progress exceeds log tail"
+                prev_log_index <= self.replication_index,
+                "replication progress exceeds released log tail"
             );
             let request = AppendEntriesRequest {
                 term: self.election.hard.current_term,
                 leader_id: self.election.id,
                 prev_log_index,
                 prev_log_term: self.log.term(prev_log_index).unwrap(),
-                entries: self.log.batch(progress.next_index),
+                entries: self
+                    .log
+                    .batch_through(progress.next_index, self.replication_index),
                 leader_commit: self.log.commit_index,
             };
             self.send(peer, Outbound::Append(request));
@@ -1338,6 +1350,86 @@ mod tests {
         }
         assert_eq!(status.borrow().last_applied, 6);
         assert_eq!(node.state_machine.state(), json!({"value":-1}));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn asynchronous_proposals_wait_for_the_heartbeat_and_a_quorum() {
+        let (_dir, mut node, _) = counter_node(3).await;
+        node.config.asynchronous_commit = true;
+        become_leader(&mut node).await;
+        assert_eq!(node.replication_index, 1); // The leader's no-op is released immediately.
+
+        // Start with the no-op replicated and its commit acknowledged by both peers.
+        for progress in node.progress.values_mut() {
+            progress.match_index = 1;
+            progress.next_index = 2;
+            progress.ack_commit = 1;
+        }
+        node.maintain().await.unwrap();
+        assert_eq!(node.log.commit_index, 1);
+
+        let deadline = node.next_heartbeat;
+        let half_interval = (deadline - Instant::now()) / 2;
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            let (tx, rx) = oneshot::channel();
+            node.handle_inbound(Inbound::Propose(json!({"op":"inc"}), tx))
+                .await
+                .unwrap();
+            node.maintain().await.unwrap();
+            assert_eq!(node.next_heartbeat, deadline);
+            assert!(node.in_flight.is_empty());
+            replies.push(rx);
+            tokio::time::advance(half_interval).await;
+        }
+        assert_eq!(node.log.last_index(), 3);
+        assert_eq!(node.replication_index, 1);
+
+        node.maintain().await.unwrap();
+        assert_eq!(node.replication_index, 3);
+        assert_eq!(node.in_flight.len(), 2);
+        assert_eq!(node.log.commit_index, 1);
+        for reply in &mut replies {
+            assert!(matches!(
+                reply.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+
+        let term = node.election.hard.current_term;
+        node.handle_completion(completion(2, term, 3, term, true))
+            .await
+            .unwrap();
+        node.maintain().await.unwrap();
+        assert_eq!(node.log.commit_index, 3);
+        for (mut reply, (index, value)) in replies.into_iter().zip([(2, 1), (3, 2)]) {
+            let result = reply.try_recv().unwrap().unwrap();
+            assert_eq!(result.index, index);
+            assert_eq!(result.state, json!({"value":value}));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn asynchronous_single_node_proposals_also_wait_for_the_heartbeat() {
+        let (_dir, mut node, _) = counter_node(1).await;
+        node.config.asynchronous_commit = true;
+        become_leader(&mut node).await;
+        assert_eq!(node.log.commit_index, 1);
+
+        let (tx, mut rx) = oneshot::channel();
+        node.handle_inbound(Inbound::Propose(json!({"op":"inc"}), tx))
+            .await
+            .unwrap();
+        node.maintain().await.unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        tokio::time::advance(node.next_heartbeat - Instant::now()).await;
+        node.maintain().await.unwrap();
+        assert_eq!(rx.try_recv().unwrap().unwrap().index, 2);
+        assert_eq!(node.log.commit_index, 2);
     }
 
     #[tokio::test]

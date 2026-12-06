@@ -89,6 +89,11 @@ node; **400** rejects invalid command syntax, size/depth, or pagination before
 appending the request. Malformed JSON
 uses Axum's validation errors; oversized HTTP bodies return **413**.
 
+By default, the leader starts replicating client entries as soon as they are
+appended. With `--asynchronous-commit`, entries are released for replication in
+batches at the regular Raft heartbeat interval. Client requests still wait for
+quorum commitment and local application in either mode.
+
 The counter starts at zero. Commands have exactly one field, `op`:
 
 | Command | Effect |
@@ -262,6 +267,9 @@ docker compose down
 membership. Keep the same value for subsequent Compose commands, or set it in
 `.env`. Odd cluster sizes are usually preferred; 3 nodes tolerate 1 failure,
 5 tolerate 2. A single node works, too.
+
+`SYNCHRONOUS_COMMIT` defaults to `true`. Set `SYNCHRONOUS_COMMIT=false` in your
+environment or `.env` to start the Compose nodes with `--asynchronous-commit`.
 
 The separate `config-generator` container runs
 [generate-config.sh](docker/generate-config.sh), writes a shared YAML file, and
