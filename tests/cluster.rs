@@ -21,7 +21,7 @@ use raft::{
         AppendEntriesRequest, AppendEntriesResponse, VoteRequest, VoteResponse,
         election_server::{Election, ElectionServer},
     },
-    replication::MAX_RPC_BYTES,
+    replication::{MAX_BATCH_BYTES, MAX_RPC_BYTES},
     transport::ElectionService,
 };
 use serde_json::{Value, json};
@@ -51,8 +51,12 @@ async fn request(
         .unwrap();
     let response = app.oneshot(request).await.unwrap();
     let status = response.status();
-    let json =
-        serde_json::from_slice(&to_bytes(response.into_body(), 16 * 1024).await.unwrap()).unwrap();
+    let json = serde_json::from_slice(
+        &to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     (status, json)
 }
 
@@ -60,6 +64,7 @@ async fn request(
 struct PartitionableService {
     id: u64,
     partition: Arc<AtomicU64>,
+    slow_large_append_ms: Arc<AtomicU64>,
     inner: ElectionService,
 }
 
@@ -89,6 +94,17 @@ impl Election for PartitionableService {
         request: Request<AppendEntriesRequest>,
     ) -> Result<Response<AppendEntriesResponse>, RpcStatus> {
         self.check_link(request.get_ref().leader_id)?;
+        let delay = self.slow_large_append_ms.load(Ordering::SeqCst);
+        if delay != 0
+            && request.get_ref().entries.iter().any(|entry| {
+                entry
+                    .command_json
+                    .as_ref()
+                    .is_some_and(|json| json.len() > MAX_BATCH_BYTES)
+            })
+        {
+            sleep(Duration::from_millis(delay)).await;
+        }
         self.inner.append_entries(request).await
     }
 }
@@ -105,6 +121,7 @@ struct Cluster {
     configs: Vec<Config>,
     running: Vec<Option<Running>>,
     partition: Arc<AtomicU64>,
+    slow_large_append_ms: Arc<AtomicU64>,
     in_memory: bool,
 }
 
@@ -147,6 +164,7 @@ impl Cluster {
             configs,
             running: (0..count).map(|_| None).collect(),
             partition: Arc::new(AtomicU64::new(0)),
+            slow_large_append_ms: Arc::new(AtomicU64::new(0)),
             in_memory,
         };
         for (i, listener) in listeners.into_iter().enumerate() {
@@ -170,6 +188,7 @@ impl Cluster {
         let service = ElectionServer::new(PartitionableService {
             id: i as u64 + 1,
             partition: self.partition.clone(),
+            slow_large_append_ms: self.slow_large_append_ms.clone(),
             inner: ElectionService::new(sender.clone(), self.configs[i].rpc_timeout()),
         })
         .max_decoding_message_size(MAX_RPC_BYTES)
@@ -367,6 +386,61 @@ async fn replicates_batches_catches_up_offline_follower_and_recovers_cluster() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_rest_write_survives_slow_replication_follower_catchup_and_restart() {
+    let mut cluster = Cluster::new(3).await;
+    let leader = cluster.leader().await;
+    let follower = (leader + 1) % 3;
+    let lagging = (leader + 2) % 3;
+    let term = cluster.logs(leader).await.current_term;
+    cluster.stop(lagging).await;
+    // Longer than both the normal RPC timeout and election timeout.
+    cluster.slow_large_append_ms.store(950, Ordering::SeqCst);
+    let pair = json!({"key":"large","value":"x".repeat(5 * 1024 * 1024)});
+    assert_eq!(
+        timeout(
+            Duration::from_secs(10),
+            request(cluster.api(leader), "POST", "/query", Some(pair.clone())),
+        )
+        .await
+        .unwrap(),
+        (StatusCode::OK, pair.clone())
+    );
+    let page = cluster.logs(leader).await;
+    assert_eq!(page.current_term, term);
+    cluster.caught_up(page.last_log_index).await;
+    assert_eq!(
+        request(cluster.api(follower), "GET", "/query?key=large", None).await,
+        (StatusCode::OK, pair.clone())
+    );
+
+    cluster.slow_large_append_ms.store(0, Ordering::SeqCst);
+    cluster.start(lagging).await;
+    cluster.caught_up(page.last_log_index).await;
+    assert_eq!(
+        request(cluster.api(lagging), "GET", "/log", None).await,
+        (StatusCode::OK, json!([pair]))
+    );
+
+    cluster.shutdown().await;
+    for i in 0..3 {
+        cluster.start(i).await;
+    }
+    let new_leader = cluster.leader_at_least(term + 1).await;
+    cluster.caught_up(page.last_log_index + 1).await;
+    assert_eq!(
+        request(
+            cluster.api((new_leader + 1) % 3),
+            "GET",
+            "/query?key=large",
+            None
+        )
+        .await,
+        (StatusCode::OK, pair)
+    );
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_quorum_never_succeeds_and_new_leader_repairs_divergent_suffix() {
     check_partition_recovery(false).await;
 }
@@ -460,8 +534,9 @@ async fn rest_writes_and_local_reads_on_every_node() {
     let mut cluster = Cluster::new(3).await;
     let leader = cluster.leader().await;
     let first = json!({"key":"test","value":[1,true]});
-    let second = json!({"key":"test","value":{"updated":true}});
-    for pair in [&first, &second] {
+    let second = json!({"key":"test","value":true});
+    let third = json!({"key":"test","value":false});
+    for pair in [&first, &second, &third] {
         assert_eq!(
             request(cluster.api(leader), "POST", "/query", Some(pair.clone())).await,
             (StatusCode::OK, pair.clone())
@@ -472,7 +547,7 @@ async fn rest_writes_and_local_reads_on_every_node() {
         cluster.api(leader),
         "POST",
         "/query",
-        Some(json!({"key":"test","value":false})),
+        Some(json!({"key":"test"})),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -481,11 +556,11 @@ async fn rest_writes_and_local_reads_on_every_node() {
     for i in 0..3 {
         assert_eq!(
             request(cluster.api(i), "GET", "/log", None).await,
-            (StatusCode::OK, json!([first, second]))
+            (StatusCode::OK, json!([first, second, third]))
         );
         assert_eq!(
             request(cluster.api(i), "GET", "/query?key=test", None).await,
-            (StatusCode::OK, second.clone())
+            (StatusCode::OK, third.clone())
         );
         if i != leader {
             assert_eq!(

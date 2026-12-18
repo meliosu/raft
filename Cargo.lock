@@ -931,6 +931,7 @@ dependencies = [
  "env_logger",
  "fs2",
  "log",
+ "mime",
  "prost",
  "protoc-bin-vendored",
  "rand",

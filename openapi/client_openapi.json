@@ -11,6 +11,7 @@
         "operationId": "post_query_post",
         "requestBody": {
           "required": true,
+          "description": "JSON request bodies, including whitespace, are limited to 1 GiB (1,073,741,824 bytes).",
           "content": {
             "application/json": {
               "schema": {
@@ -27,6 +28,9 @@
                 "schema": {}
               }
             }
+          },
+          "413": {
+            "description": "Request body exceeds 1 GiB"
           },
           "422": {
             "description": "Validation Error",
@@ -135,6 +139,9 @@
                 "type": "number"
               },
               {
+                "type": "boolean"
+              },
+              {
                 "items": {},
                 "type": "array"
               },
@@ -166,6 +173,9 @@
               },
               {
                 "type": "number"
+              },
+              {
+                "type": "boolean"
               },
               {
                 "items": {},

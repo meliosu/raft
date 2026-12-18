@@ -1,16 +1,22 @@
 //! Log matching and bounded wire batches, independent of networking and storage.
+use std::{borrow::Borrow, io, sync::Arc, time::Duration};
+
 use anyhow::{Result, ensure};
+use prost::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::proto::{AppendEntriesRequest, AppendEntriesResponse, LogEntry};
 
-pub const MAX_COMMAND_BYTES: usize = 16 * 1024;
+pub const MAX_COMMAND_BYTES: usize = 1024 * 1024 * 1024;
 pub const MAX_COMMAND_DEPTH: usize = 64;
 pub const MAX_BATCH_BYTES: usize = 128 * 1024;
 pub const MAX_BATCH_ENTRIES: usize = 64;
-pub const MAX_RPC_BYTES: usize = 256 * 1024;
+// AppendEntries metadata and the entry's protobuf envelope are extra to the
+// command itself. Both tonic and the journal use 32-bit length fields.
+pub const MAX_RPC_BYTES: usize = MAX_COMMAND_BYTES + 1024;
 pub const MAX_PAGE_ENTRIES: usize = 100;
+pub(crate) const LARGE_RPC_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -20,6 +26,10 @@ pub struct Entry {
 }
 
 pub fn validate_command(command: &Value) -> Result<()> {
+    command_size(command).map(|_| ())
+}
+
+pub(crate) fn command_size(command: &Value) -> Result<usize> {
     fn check_depth(value: &Value, depth: usize) -> Result<()> {
         ensure!(depth <= MAX_COMMAND_DEPTH, "command nesting too deep");
         match value {
@@ -38,11 +48,24 @@ pub fn validate_command(command: &Value) -> Result<()> {
         Ok(())
     }
     check_depth(command, 0)?;
-    ensure!(
-        command.to_string().len() <= MAX_COMMAND_BYTES,
-        "command too large"
-    );
-    Ok(())
+    // Measure the exact compact JSON size without allocating another copy.
+    struct Size(usize);
+
+    impl io::Write for Size {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut size = Size(0);
+    serde_json::to_writer(&mut size, command)?;
+    ensure!(size.0 <= MAX_COMMAND_BYTES, "command too large");
+    Ok(size.0)
 }
 
 #[cfg(test)]
@@ -154,7 +177,7 @@ mod tests {
         assert!(log.batch(log.last_index() + 1).is_empty());
         assert_eq!(log.batch_through(2, 3).len(), 2);
         assert!(log.batch_through(4, 3).is_empty());
-        let command = json!("x".repeat(MAX_COMMAND_BYTES - 2));
+        let command = json!("x".repeat(MAX_BATCH_BYTES / 4));
         log.replace(
             1,
             vec![
@@ -175,6 +198,21 @@ mod tests {
                 .sum::<usize>()
                 <= MAX_BATCH_BYTES
         );
+        log.replace(
+            2,
+            vec![
+                Entry {
+                    term: 1,
+                    command: Some(json!("x".repeat(MAX_BATCH_BYTES))),
+                },
+                entry(1),
+            ],
+        )
+        .unwrap();
+        assert_eq!(log.batch(1).len(), 1);
+        assert_eq!(log.batch(2).len(), 1);
+        assert!(log.large_entry(2).is_some());
+        assert_eq!(log.batch(3).len(), 1);
     }
 
     #[test]
@@ -192,8 +230,31 @@ mod tests {
         let mut req = request(0, 0, &[1], 0);
         req.entries[0].command_json = Some("invalid json".into());
         assert!(ReplicatedLog::decode(&req).is_err());
-        req.entries[0].command_json = Some(json!("x".repeat(MAX_COMMAND_BYTES)).to_string());
+        req.entries[0].command_json = Some(format!(
+            "{}null{}",
+            "[".repeat(MAX_COMMAND_DEPTH + 1),
+            "]".repeat(MAX_COMMAND_DEPTH + 1)
+        ));
         assert!(ReplicatedLog::decode(&req).is_err());
+    }
+
+    #[test]
+    fn maximum_command_fits_in_a_single_rpc() {
+        let entry = LogEntry {
+            term: u64::MAX,
+            command_json: Some(String::new()),
+        };
+        let request = AppendEntriesRequest {
+            term: u64::MAX,
+            leader_id: u64::MAX,
+            prev_log_index: u64::MAX - 2,
+            prev_log_term: u64::MAX,
+            entries: vec![entry],
+            leader_commit: u64::MAX,
+        };
+        // Enlarging the command affects two protobuf length prefixes, each
+        // growing by at most four bytes. No GiB-sized test allocation needed.
+        assert!(request.encoded_len() + MAX_COMMAND_BYTES + 8 <= MAX_RPC_BYTES);
     }
 
     #[test]
@@ -274,18 +335,18 @@ mod tests {
 // explicitly in the journal so a client null command survives a restart.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct StoredEntry {
+pub(crate) struct StoredEntry<T = Value> {
     pub term: u64,
     pub noop: bool,
-    pub command: Value,
+    pub command: T,
 }
 
-impl From<&Entry> for StoredEntry {
-    fn from(entry: &Entry) -> Self {
+impl<'a> From<&'a Entry> for StoredEntry<&'a Value> {
+    fn from(entry: &'a Entry) -> Self {
         Self {
             term: entry.term,
             noop: entry.command.is_none(),
-            command: entry.command.clone().unwrap_or(Value::Null),
+            command: entry.command.as_ref().unwrap_or(&Value::Null),
         }
     }
 }
@@ -309,15 +370,56 @@ impl Entry {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct PreparedEntry {
+    entry: Arc<Entry>,
+    pub(crate) command_bytes: usize,
+}
+
+impl PreparedEntry {
+    pub(crate) fn new(entry: Entry) -> Result<Self> {
+        let command_bytes = entry.command.as_ref().map(command_size).transpose()?;
+        Ok(Self {
+            entry: Arc::new(entry),
+            command_bytes: command_bytes.unwrap_or(0),
+        })
+    }
+
+    fn batch_bytes(&self) -> usize {
+        // Two protobuf envelopes and the term take at most 25 bytes.
+        self.command_bytes + 32
+    }
+
+    pub(crate) fn wire(&self) -> Result<LogEntry> {
+        let mut bytes = Vec::with_capacity(self.command_bytes);
+        let command_json = if let Some(command) = &self.entry.command {
+            serde_json::to_writer(&mut bytes, command)?;
+            Some(String::from_utf8(bytes)?)
+        } else {
+            None
+        };
+        Ok(LogEntry {
+            term: self.entry.term,
+            command_json,
+        })
+    }
+}
+
+impl Borrow<Entry> for PreparedEntry {
+    fn borrow(&self) -> &Entry {
+        &self.entry
+    }
+}
+
 #[derive(Default)]
 pub struct ReplicatedLog {
-    entries: Vec<Entry>,
+    entries: Vec<PreparedEntry>,
     pub commit_index: u64,
 }
 
-pub struct AppendPlan {
+pub struct AppendPlan<T = Entry> {
     pub response: AppendEntriesResponse,
-    pub mutation: Option<(u64, Vec<Entry>)>,
+    pub mutation: Option<(u64, Vec<T>)>,
     pub commit_index: u64,
 }
 
@@ -335,26 +437,50 @@ impl ReplicatedLog {
     }
 
     pub fn entry(&self, index: u64) -> Option<&Entry> {
+        self.prepared_entry(index).map(Borrow::borrow)
+    }
+
+    fn prepared_entry(&self, index: u64) -> Option<&PreparedEntry> {
         usize::try_from(index.checked_sub(1)?)
             .ok()
             .and_then(|i| self.entries.get(i))
     }
 
+    pub(crate) fn large_entry(&self, index: u64) -> Option<PreparedEntry> {
+        self.prepared_entry(index)
+            .filter(|entry| entry.batch_bytes() > MAX_BATCH_BYTES)
+            .cloned()
+    }
+
     pub(crate) fn commands(&self) -> impl Iterator<Item = &Value> {
         self.entries
             .iter()
-            .filter_map(|entry| entry.command.as_ref())
+            .filter_map(|entry| entry.entry.command.as_ref())
     }
 
     pub fn last_index_of_term(&self, term: u64) -> Option<u64> {
         // Terms are nondecreasing, so even a very long conflicting term takes
         // logarithmic work rather than scanning the entire retained log.
-        let end = self.entries.partition_point(|entry| entry.term <= term);
-        (end > 0 && self.entries[end - 1].term == term).then_some(end as u64)
+        let end = self
+            .entries
+            .partition_point(|entry| entry.entry.term <= term);
+        (end > 0 && self.entries[end - 1].entry.term == term).then_some(end as u64)
     }
 
     /// Also used during journal replay. Never replace an already committed entry.
     pub fn replace(&mut self, from: u64, entries: Vec<Entry>) -> Result<()> {
+        let entries = entries
+            .into_iter()
+            .map(PreparedEntry::new)
+            .collect::<Result<Vec<_>>>()?;
+        self.replace_prepared(from, entries)
+    }
+
+    pub(crate) fn replace_prepared(
+        &mut self,
+        from: u64,
+        entries: Vec<PreparedEntry>,
+    ) -> Result<()> {
         ensure!(
             from > self.commit_index && from <= self.last_index() + 1,
             "invalid log suffix replacement or overwrite of committed entry"
@@ -363,13 +489,10 @@ impl ReplicatedLog {
         let mut previous = self.term(from - 1).unwrap();
         for entry in &entries {
             ensure!(
-                entry.term > 0 && entry.term >= previous,
+                entry.entry.term > 0 && entry.entry.term >= previous,
                 "invalid log terms"
             );
-            if let Some(command) = &entry.command {
-                validate_command(command)?;
-            }
-            previous = entry.term;
+            previous = entry.entry.term;
         }
         self.entries.truncate((from - 1) as usize);
         self.entries.extend(entries);
@@ -384,26 +507,32 @@ impl ReplicatedLog {
         let mut bytes = 0;
         let mut batch = Vec::new();
         for index in from..=through.min(self.last_index()) {
-            let entry = self.entry(index).unwrap().wire();
-            let size = prost::Message::encoded_len(&entry) + 8;
-            if batch.len() == MAX_BATCH_ENTRIES || bytes + size > MAX_BATCH_BYTES {
+            let entry = self.prepared_entry(index).unwrap();
+            let size = entry.batch_bytes();
+            if batch.len() == MAX_BATCH_ENTRIES
+                || (!batch.is_empty() && bytes + size > MAX_BATCH_BYTES)
+            {
                 break;
             }
             bytes += size;
-            batch.push(entry);
+            batch.push(entry.entry.wire());
         }
         batch
     }
 
     pub fn decode(request: &AppendEntriesRequest) -> Result<Vec<Entry>> {
+        Ok(Self::decode_prepared(request)?
+            .into_iter()
+            .map(|entry| Arc::unwrap_or_clone(entry.entry))
+            .collect())
+    }
+
+    pub(crate) fn decode_prepared(request: &AppendEntriesRequest) -> Result<Vec<PreparedEntry>> {
         ensure!(
             request.entries.len() <= MAX_BATCH_ENTRIES,
             "too many entries"
         );
-        ensure!(
-            prost::Message::encoded_len(request) <= MAX_RPC_BYTES,
-            "RPC too large"
-        );
+        ensure!(request.encoded_len() <= MAX_RPC_BYTES, "RPC too large");
         ensure!(
             (request.prev_log_index == 0) == (request.prev_log_term == 0),
             "invalid previous entry"
@@ -418,6 +547,7 @@ impl ReplicatedLog {
             .filter(|last| *last < u64::MAX)
             .ok_or_else(|| anyhow::anyhow!("log index overflow"))?;
         let mut previous = request.prev_log_term;
+        let mut command_bytes = 0;
         request
             .entries
             .iter()
@@ -432,15 +562,19 @@ impl ReplicatedLog {
                     .as_ref()
                     .map(|json| {
                         ensure!(json.len() <= MAX_COMMAND_BYTES, "command too large");
-                        let command = serde_json::from_str::<Value>(json)?;
-                        validate_command(&command)?;
-                        Ok(command)
+                        serde_json::from_str::<Value>(json).map_err(Into::into)
                     })
                     .transpose()?;
-                Ok(Entry {
+                let entry = PreparedEntry::new(Entry {
                     term: entry.term,
                     command,
-                })
+                })?;
+                command_bytes += entry.command_bytes;
+                ensure!(
+                    command_bytes <= MAX_COMMAND_BYTES,
+                    "command batch too large"
+                );
+                Ok(entry)
             })
             .collect()
     }
@@ -448,8 +582,24 @@ impl ReplicatedLog {
     pub fn plan_append(
         &self,
         request: &AppendEntriesRequest,
-        mut entries: Vec<Entry>,
+        entries: Vec<Entry>,
     ) -> Result<AppendPlan> {
+        self.plan(request, entries)
+    }
+
+    pub(crate) fn plan_prepared_append(
+        &self,
+        request: &AppendEntriesRequest,
+        entries: Vec<PreparedEntry>,
+    ) -> Result<AppendPlan<PreparedEntry>> {
+        self.plan(request, entries)
+    }
+
+    fn plan<T: Borrow<Entry>>(
+        &self,
+        request: &AppendEntriesRequest,
+        mut entries: Vec<T>,
+    ) -> Result<AppendPlan<T>> {
         let mut response = AppendEntriesResponse {
             term: request.term,
             success: false,
@@ -460,12 +610,16 @@ impl ReplicatedLog {
             response.conflict_index = self.last_index() + 1;
         } else if self.term(request.prev_log_index) != Some(request.prev_log_term) {
             let term = self.term(request.prev_log_index).unwrap();
-            let first = self.entries.partition_point(|entry| entry.term < term) as u64 + 1;
+            let first = self
+                .entries
+                .partition_point(|entry| entry.entry.term < term) as u64
+                + 1;
             response.conflict_term = term;
             response.conflict_index = first;
         } else {
             let mut conflict = None;
             for (offset, entry) in entries.iter().enumerate() {
+                let entry = entry.borrow();
                 let index = request.prev_log_index + offset as u64 + 1;
                 match self.entry(index) {
                     Some(existing) if existing.term == entry.term => {

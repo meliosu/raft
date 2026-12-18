@@ -2,16 +2,17 @@ use std::time::Duration;
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{
-        DefaultBodyLimit, Query, State,
-        rejection::{JsonRejection, QueryRejection},
+        DefaultBodyLimit, FromRequest, Query, Request, State,
+        rejection::{JsonRejection, MissingJsonContentType, QueryRejection},
     },
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
 use log::trace;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -21,11 +22,12 @@ use tokio::{
 use crate::{
     election::Status,
     node::{ClientError, Inbound},
-    replication::{MAX_COMMAND_BYTES, validate_command},
+    replication::{MAX_BATCH_BYTES, MAX_COMMAND_BYTES, command_size},
     state_machine::KeyValueCommand,
 };
 
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+const LARGE_WRITE_TIMEOUT: Duration = Duration::from_secs(360);
 
 #[derive(Clone)]
 struct ApiState {
@@ -37,7 +39,7 @@ pub fn router(status: watch::Receiver<Status>, sender: mpsc::Sender<Inbound>) ->
     Router::new()
         .route("/query", get(get_query).post(post_query))
         .route("/log", get(get_log))
-        .layer(DefaultBodyLimit::max(MAX_COMMAND_BYTES + 1024))
+        .layer(DefaultBodyLimit::max(MAX_COMMAND_BYTES))
         .with_state(ApiState { status, sender })
 }
 
@@ -56,6 +58,16 @@ fn validation_error(location: &[&str], code: &str, message: &str) -> ApiError {
     )
 }
 
+fn json_error(error: JsonRejection) -> ApiError {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return ApiError(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({ "error": "payload_too_large" }),
+        );
+    }
+    validation_error(&["body"], "json_invalid", &error.body_text())
+}
+
 #[derive(Deserialize)]
 struct KeyQuery {
     key: Option<String>,
@@ -64,7 +76,7 @@ struct KeyQuery {
 async fn get_query(
     State(state): State<ApiState>,
     query: Result<Query<KeyQuery>, QueryRejection>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let location = ["query", "key"];
     let Query(query) =
         query.map_err(|error| validation_error(&location, "value_error", &error.body_text()))?;
@@ -93,7 +105,15 @@ async fn get_query(
     })
     .await
     .map_err(|_| ClientError::Busy)??;
-    Ok(Json(json!({ "key": key, "value": value })))
+    #[derive(Serialize)]
+    struct KeyValue {
+        key: String,
+        value: Option<Value>,
+    }
+
+    tokio::task::spawn_blocking(move || Json(KeyValue { key, value }).into_response())
+        .await
+        .map_err(|_| ClientError::Unavailable.into())
 }
 
 async fn get_log(State(state): State<ApiState>) -> Result<Response, ApiError> {
@@ -109,47 +129,70 @@ async fn get_log(State(state): State<ApiState>) -> Result<Response, ApiError> {
     })
     .await
     .map_err(|_| ClientError::Busy)??;
-    // The local suffix can contain commands from a different state machine.
-    let entries: Vec<_> = commands
-        .iter()
-        .filter_map(|command| KeyValueCommand::parse(command).ok())
-        .collect();
-    Ok(Json(entries).into_response())
+    tokio::task::spawn_blocking(move || {
+        // The local suffix can contain commands from a different state machine.
+        let entries: Vec<_> = commands
+            .iter()
+            .filter_map(|command| KeyValueCommand::parse(command).ok())
+            .collect();
+        Json(entries).into_response()
+    })
+    .await
+    .map_err(|_| ClientError::Unavailable.into())
 }
 
-async fn post_query(
-    State(state): State<ApiState>,
-    body: Result<Json<Value>, JsonRejection>,
-) -> Result<Json<Value>, ApiError> {
-    let Json(body) = body.map_err(|error| {
-        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            return ApiError(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                json!({ "error": "payload_too_large" }),
-            );
-        }
-        validation_error(&["body"], "json_invalid", &error.body_text())
-    })?;
-    let KeyValueCommand { key, value } = KeyValueCommand::parse(&body).map_err(|error| {
-        let mut location = vec!["body"];
-        location.extend(error.field);
-        validation_error(&location, error.code, error.message)
-    })?;
-    let command = json!({ "key": key, "value": value });
-    validate_command(&command)
-        .map_err(|error| validation_error(&["body"], "value_error", &error.to_string()))?;
-    timeout(CLIENT_TIMEOUT, async {
+async fn post_query(State(state): State<ApiState>, request: Request) -> Result<Response, ApiError> {
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<mime::Mime>().ok());
+    if !content_type.is_some_and(|media_type| {
+        media_type.type_() == mime::APPLICATION
+            && (media_type.subtype() == mime::JSON || media_type.suffix() == Some(mime::JSON))
+    }) {
+        return Err(json_error(MissingJsonContentType::default().into()));
+    }
+    let bytes = Bytes::from_request(request, &state)
+        .await
+        .map_err(|error| json_error(error.into()))?;
+    let (size, command, echo) = tokio::task::spawn_blocking(move || {
+        // Parsing and sizing GiB-scale JSON must not occupy a network worker.
+        let Json(mut body) = Json::<Value>::from_bytes(&bytes).map_err(json_error)?;
+        drop(bytes);
+        KeyValueCommand::parse(&body).map_err(|error| {
+            let mut location = vec!["body"];
+            location.extend(error.field);
+            validation_error(&location, error.code, error.message)
+        })?;
+        body.as_object_mut()
+            .unwrap()
+            .retain(|field, _| field == "key" || field == "value");
+        let size = command_size(&body)
+            .map_err(|error| validation_error(&["body"], "value_error", &error.to_string()))?;
+        Ok::<_, ApiError>((size, body.clone(), body))
+    })
+    .await
+    .map_err(|_| ClientError::Unavailable)??;
+    let limit = if size > MAX_BATCH_BYTES {
+        LARGE_WRITE_TIMEOUT
+    } else {
+        CLIENT_TIMEOUT
+    };
+    timeout(limit, async {
         let (reply, receiver) = oneshot::channel();
         state
             .sender
-            .send(Inbound::ProposeWrite(command.clone(), reply))
+            .send(Inbound::ProposeWrite(command, reply))
             .await
             .map_err(|_| ClientError::Unavailable)?;
         receiver.await.map_err(|_| ClientError::OutcomeUnknown)?
     })
     .await
     .map_err(|_| ClientError::OutcomeUnknown)??;
-    Ok(Json(command))
+    tokio::task::spawn_blocking(move || Json(echo).into_response())
+        .await
+        .map_err(|_| ClientError::Unavailable.into())
 }
 
 impl IntoResponse for ClientError {
@@ -342,7 +385,13 @@ mod tests {
                     .method("POST")
                     .uri("/query")
                     .header("content-type", "application/json")
-                    .body(Body::from("x".repeat(MAX_COMMAND_BYTES + 2048)))
+                    .body(Body::from_stream(tokio_stream::iter(
+                        std::iter::repeat_n(
+                            Bytes::from(vec![b'x'; 64 * 1024]),
+                            MAX_COMMAND_BYTES / (64 * 1024) + 1,
+                        )
+                        .map(Ok::<_, std::convert::Infallible>),
+                    )))
                     .unwrap(),
             )
             .await
@@ -397,7 +446,6 @@ mod tests {
             (r#"{"value":1}"#, json!(["body", "key"])),
             (r#"{"key":42,"value":null}"#, json!(["body", "key"])),
             (r#"{"key":"test"}"#, json!(["body", "value"])),
-            (r#"{"key":"test","value":true}"#, json!(["body", "value"])),
         ] {
             let response = app
                 .clone()

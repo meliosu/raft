@@ -86,13 +86,6 @@ impl<'a> KeyValueCommand<'a> {
             message: "Key must be a string",
         })?;
         let value = required("value")?;
-        if value.is_boolean() {
-            return Err(KeyValueValidationError {
-                field: Some("value"),
-                code: "value_error",
-                message: "Value must be a string, number, array, object, or null",
-            });
-        }
         Ok(Self { key, value })
     }
 }

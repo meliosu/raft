@@ -56,16 +56,15 @@ curl -i http://127.0.0.1:8082/query \
 # HTTP 200: {"key":"example","value":{"count":1}}
 ```
 
-Both fields are required. A value can be a string, number, array, object, or
-`null`; arrays and objects can contain any JSON values. Writing the same key
-again replaces its value.
+Both fields are required. A value can be any JSON value, including `true`,
+`false`, and `null`. Writing the same key again replaces its value.
 
 `POST /query` returns **200 only after the entry is replicated to a strict
 majority, committed, and applied locally**. Replicas sync to disk in the default
 mode; in-memory replicas acknowledge volatile storage instead. A follower
 returns **409** with
 `{"error":"not_leader","leader_id":2}` (or a null leader ID). There is no
-automatic forwarding. If leadership is lost or the five-second wait expires,
+automatic forwarding. If leadership is lost or the commit wait expires,
 **504** with `error: "outcome_unknown"` means the entry **may still commit**.
 Retrying can produce duplicate log entries. **503** indicates a busy or
 unavailable node. Invalid requests return **422** with a JSON `detail` array;
@@ -76,9 +75,12 @@ appended. With `--asynchronous-commit`, entries are released for replication in
 batches at the regular Raft heartbeat interval. Client requests still wait for
 quorum commitment and local application in either mode.
 
-All state machines' commands are limited to 16 KiB of compact JSON and 64 nesting
-levels. HTTP request bodies are limited to 17 KiB, including whitespace. At most
-128 client proposals can wait for commitment on a node.
+All state machines' commands are limited to 1 GiB of compact JSON and 64 nesting
+levels. The entire HTTP request body, including `key`, `value`, and whitespace,
+must fit within 1 GiB (1,073,741,824 bytes). The commit wait is five seconds for
+ordinary writes and six minutes for commands over 128 KiB. At most 128 client
+proposals can wait for commitment on a node. Large commands are buffered in
+memory and retained in the log, so allow memory and disk space on every replica.
 
 Read a key or inspect the log on any node, including followers:
 
@@ -197,9 +199,13 @@ preserving their terms and votes. Preserve **both** files; do not edit or remove
 durable state. Storage errors stop the node rather than acknowledging unsafe
 writes.
 
-Replication reuses connections, bounds requests to 64 entries and approximately
-128 KiB, and permits one outstanding RPC per peer. Conflict-term hints accelerate
-catch-up. Request/response sizes are capped at 256 KiB. Membership is trusted;
+Replication batches up to 64 entries using a 128 KiB target. A command that
+exceeds the batch budget is sent by itself. Each peer has at most one data
+append outstanding; the leader can send separate heartbeats while a large append
+is in progress. Conflict-term hints accelerate catch-up. Large appends allow at
+least three minutes per RPC. The gRPC limit allows 1 GiB plus room for protobuf
+metadata. Upgrade all replicas before sending commands that exceed the earlier
+limits or use a boolean value. Membership is trusted;
 there is no authentication or TLS, so use a private network. The RPC change
 replaces Heartbeat rather than supporting rolling upgrades from election-only
 nodes: upgrade all nodes together.

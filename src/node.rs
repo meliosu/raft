@@ -1,6 +1,7 @@
 //! One task owns Raft and application state. Network I/O is bounded per peer;
 //! When enabled, durable mutations run on the blocking pool before acknowledgement.
 use std::{
+    borrow::Borrow,
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::Duration,
@@ -8,12 +9,13 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use log::{debug, info, trace, warn};
+use prost::Message;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::{
     sync::{mpsc, oneshot, watch},
-    task::JoinSet,
-    time::{Instant, sleep_until, timeout},
+    task::{JoinHandle, JoinSet},
+    time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Status as RpcStatus, transport::Endpoint};
@@ -25,7 +27,10 @@ use crate::{
         AppendEntriesRequest, AppendEntriesResponse, VoteRequest, VoteResponse,
         election_client::ElectionClient,
     },
-    replication::{Entry, MAX_PAGE_ENTRIES, MAX_RPC_BYTES, ReplicatedLog, validate_command},
+    replication::{
+        Entry, LARGE_RPC_TIMEOUT, MAX_BATCH_BYTES, MAX_PAGE_ENTRIES, MAX_RPC_BYTES, PreparedEntry,
+        ReplicatedLog,
+    },
     state_machine::{CommandError, KeyValueStore, StateMachine},
     storage::{HardState, Storage},
 };
@@ -103,8 +108,10 @@ pub enum Inbound {
 
 enum Outbound {
     Vote(VoteRequest),
-    Append(AppendEntriesRequest),
+    Append(AppendEntriesRequest, Option<PreparedEntry>),
 }
+
+type PeerClient = ElectionClient<tonic::transport::Channel>;
 
 enum Reply {
     Vote(VoteResponse),
@@ -169,7 +176,7 @@ pub struct Node {
     storage: Option<Arc<Storage>>,
     inbound: mpsc::Receiver<Inbound>,
     status: watch::Sender<Status>,
-    clients: HashMap<u64, ElectionClient<tonic::transport::Channel>>,
+    clients: HashMap<u64, PeerClient>,
     in_flight: HashSet<u64>,
     unreachable: HashSet<u64>,
     calls: JoinSet<Completion>,
@@ -304,7 +311,8 @@ impl Node {
     }
 
     async fn commit_election(&mut self, mut next: Election) -> Result<()> {
-        if self.election.role == Role::Leader && next.role != Role::Leader {
+        let stepped_down = self.election.role == Role::Leader && next.role != Role::Leader;
+        if stepped_down {
             next.deadline = Self::deadline(&self.config);
         }
         if next.hard != self.election.hard
@@ -317,22 +325,42 @@ impl Node {
                 .context("persisting term/vote; node must stop on storage failure")?;
         }
         self.election = next;
+        if stepped_down {
+            // Obsolete transfers must not block a peer if this node wins a
+            // later election before the large RPC deadline expires.
+            self.calls = JoinSet::new();
+            self.in_flight.clear();
+        }
         Ok(())
     }
 
     /// Update the live suffix only after any configured disk write succeeds.
-    async fn replace_log_suffix(&mut self, from: u64, mut entries: Vec<Entry>) -> Result<()> {
+    async fn replace_log_suffix(&mut self, from: u64, entries: Vec<Entry>) -> Result<()> {
+        let entries = entries
+            .into_iter()
+            .map(PreparedEntry::new)
+            .collect::<Result<Vec<_>>>()?;
+        self.replace_prepared_suffix(from, entries).await
+    }
+
+    async fn replace_prepared_suffix(
+        &mut self,
+        from: u64,
+        mut entries: Vec<PreparedEntry>,
+    ) -> Result<()> {
         if let Some(storage) = &self.storage {
             let storage = Arc::clone(storage);
             // Return the batch from the blocking job instead of cloning it.
-            entries = tokio::task::spawn_blocking(move || {
-                storage.append(from, &entries)?;
+            let job = tokio::task::spawn_blocking(move || {
+                storage.append_prepared(from, &entries)?;
                 Ok::<_, anyhow::Error>(entries)
-            })
-            .await?
-            .context("persisting log; node must stop on storage failure")?;
+            });
+            entries = self
+                .finish_with_heartbeats(job)
+                .await?
+                .context("persisting log; node must stop on storage failure")?;
         }
-        self.log.replace(from, entries)?;
+        self.log.replace_prepared(from, entries)?;
         self.election.set_log_tail(
             self.log.last_index(),
             self.log.term(self.log.last_index()).unwrap(),
@@ -340,22 +368,106 @@ impl Node {
         Ok(())
     }
 
+    // A liveness-only AppendEntries proves no log progress. It can run alongside
+    // a large append without updating next_index, match_index, or ack_commit.
+    async fn heartbeat(
+        mut client: PeerClient,
+        term: u64,
+        leader_id: u64,
+        limit: Duration,
+    ) -> Result<AppendEntriesResponse, RpcStatus> {
+        let mut request = Request::new(AppendEntriesRequest {
+            term,
+            leader_id,
+            ..Default::default()
+        });
+        request.set_timeout(limit);
+        timeout(limit, client.append_entries(request))
+            .await
+            .map_err(|_| RpcStatus::deadline_exceeded("heartbeat timed out"))?
+            .map(tonic::Response::into_inner)
+    }
+
+    async fn heartbeat_until_new_term(
+        client: PeerClient,
+        term: u64,
+        leader_id: u64,
+        limit: Duration,
+        period: Duration,
+    ) -> AppendEntriesResponse {
+        let mut ticks = interval_at(Instant::now(), period);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            if let Ok(response) = Self::heartbeat(client.clone(), term, leader_id, limit).await
+                && response.term > term
+            {
+                return response;
+            }
+        }
+    }
+
+    async fn finish_with_heartbeats<T>(&mut self, mut job: JoinHandle<T>) -> Result<T> {
+        if self.election.role != Role::Leader || self.clients.is_empty() {
+            return Ok(job.await?);
+        }
+
+        let period = Duration::from_millis(self.config.heartbeat_interval_ms);
+        tokio::select! {
+            result = &mut job => return Ok(result?),
+            _ = tokio::time::sleep(period) => {}
+        }
+        let leader_id = self.election.id;
+        let term = self.election.hard.current_term;
+        let limit = self.config.rpc_timeout();
+        let mut heartbeats = JoinSet::new();
+        for client in self.clients.values() {
+            heartbeats.spawn(Self::heartbeat_until_new_term(
+                client.clone(),
+                term,
+                leader_id,
+                limit,
+                period,
+            ));
+        }
+        tokio::select! {
+            result = &mut job => Ok(result?),
+            result = heartbeats.join_next() => {
+                let response = result.context("no heartbeat tasks")??;
+                drop(heartbeats);
+                let mut next = self.election.clone();
+                next.observe_term(response.term);
+                self.commit_election(next).await?;
+                Ok(job.await?)
+            }
+        }
+    }
+
     fn send(&mut self, peer: u64, outbound: Outbound) {
         if !self.in_flight.insert(peer) {
             return;
         }
         let mut client = self.clients[&peer].clone();
-        let limit = self.config.rpc_timeout();
+        let rpc_timeout = self.config.rpc_timeout();
+        let period = Duration::from_millis(self.config.heartbeat_interval_ms);
+        let leader_id = self.election.id;
         self.calls.spawn(async move {
-            let (sent_term, prev_index, last_index, leader_commit) = match &outbound {
-                Outbound::Vote(r) => (r.term, 0, 0, 0),
-                Outbound::Append(r) => (
+            let (sent_term, prev_index, last_index, leader_commit, large) = match &outbound {
+                Outbound::Vote(r) => (r.term, 0, 0, 0, false),
+                Outbound::Append(r, large_entry) => (
                     r.term,
                     r.prev_log_index,
-                    r.prev_log_index + r.entries.len() as u64,
+                    r.prev_log_index + r.entries.len() as u64 + u64::from(large_entry.is_some()),
                     r.leader_commit,
+                    large_entry.is_some(),
                 ),
             };
+            let limit = if large {
+                rpc_timeout.max(LARGE_RPC_TIMEOUT)
+            } else {
+                rpc_timeout
+            };
+            let heartbeat_client = client.clone();
             let call = async {
                 match outbound {
                     Outbound::Vote(body) => {
@@ -366,7 +478,14 @@ impl Node {
                             .await
                             .map(|r| Reply::Vote(r.into_inner()))
                     }
-                    Outbound::Append(body) => {
+                    Outbound::Append(mut body, large_entry) => {
+                        if let Some(entry) = large_entry {
+                            let wire_entry = tokio::task::spawn_blocking(move || entry.wire())
+                                .await
+                                .map_err(|error| RpcStatus::internal(error.to_string()))?
+                                .map_err(|error| RpcStatus::internal(error.to_string()))?;
+                            body.entries.push(wire_entry);
+                        }
                         let mut request = Request::new(body);
                         request.set_timeout(limit);
                         client
@@ -376,9 +495,26 @@ impl Node {
                     }
                 }
             };
-            let reply = timeout(limit, call)
-                .await
-                .unwrap_or_else(|_| Err(RpcStatus::deadline_exceeded("peer RPC timed out")));
+            let call = async {
+                timeout(limit, call)
+                    .await
+                    .unwrap_or_else(|_| Err(RpcStatus::deadline_exceeded("peer RPC timed out")))
+            };
+            let reply = if large {
+                let keep_alive = Self::heartbeat_until_new_term(
+                    heartbeat_client,
+                    sent_term,
+                    leader_id,
+                    rpc_timeout,
+                    period,
+                );
+                tokio::select! {
+                    reply = call => reply,
+                    response = keep_alive => Ok(Reply::Append(response)),
+                }
+            } else {
+                call.await
+            };
             Completion {
                 peer,
                 sent_term,
@@ -416,7 +552,7 @@ impl Node {
                 self.commit_election(next).await?;
                 let _ = reply.send(Ok(response));
             }
-            Inbound::Append(request, reply) => {
+            Inbound::Append(mut request, reply) => {
                 if !self.election.is_remote_member(request.leader_id) || request.term == 0 {
                     warn!(
                         "node={} invalid AppendEntries leader={} term={}",
@@ -427,7 +563,24 @@ impl Node {
                     )));
                     return Ok(());
                 }
-                let entries = match ReplicatedLog::decode(&request) {
+                let large = request.encoded_len() > MAX_BATCH_BYTES;
+                let entry_count = request.entries.len();
+                let decoded = if large {
+                    // Release the wire JSON before allocating the journal frame.
+                    let wire = request;
+                    let (metadata, decoded) = tokio::task::spawn_blocking(move || {
+                        let decoded = ReplicatedLog::decode_prepared(&wire);
+                        let mut metadata = wire;
+                        metadata.entries.clear();
+                        (metadata, decoded)
+                    })
+                    .await?;
+                    request = metadata;
+                    decoded
+                } else {
+                    ReplicatedLog::decode_prepared(&request)
+                };
+                let entries = match decoded {
                     Ok(entries) => entries,
                     Err(error) => {
                         warn!("node={} invalid AppendEntries: {error}", self.election.id);
@@ -452,18 +605,23 @@ impl Node {
                     }));
                     return Ok(());
                 }
-                let plan = self.log.plan_append(&request, entries)?;
+                let plan = self.log.plan_prepared_append(&request, entries)?;
                 trace!(
                     "node={} AppendEntries leader={} term={} prev={} entries={} success={}",
                     self.election.id,
                     request.leader_id,
                     request.term,
                     request.prev_log_index,
-                    request.entries.len(),
+                    entry_count,
                     plan.response.success
                 );
                 if let Some((from, entries)) = plan.mutation {
-                    self.replace_log_suffix(from, entries).await?;
+                    self.replace_prepared_suffix(from, entries).await?;
+                    if large {
+                        // The actor did not run its election timer during disk
+                        // I/O; give queued heartbeats a chance to be processed.
+                        self.election.deadline = Self::deadline(&self.config);
+                    }
                 }
                 self.log.commit_index = plan.commit_index;
                 let _ = reply.send(Ok(plan.response));
@@ -531,26 +689,45 @@ impl Node {
             });
         } else if self.pending.len() >= MAX_PENDING {
             reply.fail(ClientError::Busy);
-        } else if validate_command(&command).is_err() {
-            reply.fail(ClientError::InvalidCommand);
-        } else if let Err(error) = self.state_machine.validate(&command) {
-            reply.fail(ClientError::Rejected(error));
         } else {
+            let term = self.election.hard.current_term;
+            let job = tokio::task::spawn_blocking(move || {
+                PreparedEntry::new(Entry {
+                    term,
+                    command: Some(command),
+                })
+            });
+            let entry = match self.finish_with_heartbeats(job).await? {
+                Ok(entry) => entry,
+                Err(_) => {
+                    reply.fail(ClientError::InvalidCommand);
+                    return Ok(());
+                }
+            };
+            if self.election.role != Role::Leader {
+                reply.fail(ClientError::NotLeader {
+                    leader_id: self.election.leader_id,
+                });
+                return Ok(());
+            }
+            if reply.is_closed() {
+                return Ok(());
+            }
+            let proposed: &Entry = entry.borrow();
+            if let Err(error) = self
+                .state_machine
+                .validate(proposed.command.as_ref().unwrap())
+            {
+                reply.fail(ClientError::Rejected(error));
+                return Ok(());
+            }
             let index = self
                 .log
                 .last_index()
                 .checked_add(1)
                 .filter(|i| *i < u64::MAX)
                 .context("log index exhausted")?;
-            let term = self.election.hard.current_term;
-            self.replace_log_suffix(
-                index,
-                vec![Entry {
-                    term,
-                    command: Some(command),
-                }],
-            )
-            .await?;
+            self.replace_prepared_suffix(index, vec![entry]).await?;
             self.pending.insert(index, Pending { term, reply });
         }
         Ok(())
@@ -833,17 +1010,24 @@ impl Node {
                 prev_log_index <= self.replication_index,
                 "replication progress exceeds released log tail"
             );
+            let large_entry = (progress.next_index <= self.replication_index)
+                .then(|| self.log.large_entry(progress.next_index))
+                .flatten();
+            let entries = if large_entry.is_some() {
+                Vec::new()
+            } else {
+                self.log
+                    .batch_through(progress.next_index, self.replication_index)
+            };
             let request = AppendEntriesRequest {
                 term: self.election.hard.current_term,
                 leader_id: self.election.id,
                 prev_log_index,
                 prev_log_term: self.log.term(prev_log_index).unwrap(),
-                entries: self
-                    .log
-                    .batch_through(progress.next_index, self.replication_index),
+                entries,
                 leader_commit: self.log.commit_index,
             };
-            self.send(peer, Outbound::Append(request));
+            self.send(peer, Outbound::Append(request, large_entry));
         }
         Ok(())
     }

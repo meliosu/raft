@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use prost::Message;
 use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
@@ -12,6 +13,7 @@ use crate::{
         AppendEntriesRequest, AppendEntriesResponse, VoteRequest, VoteResponse,
         election_server::Election,
     },
+    replication::{LARGE_RPC_TIMEOUT, MAX_BATCH_BYTES},
 };
 
 #[derive(Clone)]
@@ -29,8 +31,9 @@ impl ElectionService {
         &self,
         event: Inbound,
         receiver: oneshot::Receiver<Result<T, Status>>,
+        limit: Duration,
     ) -> Result<Response<T>, Status> {
-        timeout(self.timeout, async {
+        timeout(limit, async {
             self.sender
                 .send(event)
                 .await
@@ -52,8 +55,12 @@ impl Election for ElectionService {
         request: Request<VoteRequest>,
     ) -> Result<Response<VoteResponse>, Status> {
         let (reply, receiver) = oneshot::channel();
-        self.dispatch(Inbound::Vote(request.into_inner(), reply), receiver)
-            .await
+        self.dispatch(
+            Inbound::Vote(request.into_inner(), reply),
+            receiver,
+            self.timeout,
+        )
+        .await
     }
 
     async fn append_entries(
@@ -61,7 +68,16 @@ impl Election for ElectionService {
         request: Request<AppendEntriesRequest>,
     ) -> Result<Response<AppendEntriesResponse>, Status> {
         let (reply, receiver) = oneshot::channel();
-        self.dispatch(Inbound::Append(request.into_inner(), reply), receiver)
-            .await
+        let limit = if request.get_ref().encoded_len() > MAX_BATCH_BYTES {
+            self.timeout.max(LARGE_RPC_TIMEOUT)
+        } else {
+            self.timeout
+        };
+        self.dispatch(
+            Inbound::Append(request.into_inner(), reply),
+            receiver,
+            limit,
+        )
+        .await
     }
 }

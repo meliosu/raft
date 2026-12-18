@@ -1,5 +1,6 @@
 //! Durable term/vote storage and a checksummed, append-only log mutation journal.
 use std::{
+    borrow::Borrow,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
@@ -10,17 +11,20 @@ use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
-use crate::replication::{Entry, ReplicatedLog, StoredEntry};
+use crate::replication::{
+    Entry, MAX_BATCH_ENTRIES, MAX_COMMAND_BYTES, PreparedEntry, ReplicatedLog, StoredEntry,
+};
 
-// Enough for 64 maximum-sized canonical commands plus JSON record overhead,
-// including wire commands whose numeric spelling expands during normalization.
-const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+// AppendEntries bounds the sum of canonical command sizes separately from the
+// wire size. Reserve space for the mutation and each entry's JSON fields.
+const FRAME_OVERHEAD: usize = 64 + MAX_BATCH_ENTRIES * 64;
+const MAX_FRAME_BYTES: usize = MAX_COMMAND_BYTES + FRAME_OVERHEAD;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Mutation {
+struct Mutation<E> {
     from: u64,
-    entries: Vec<StoredEntry>,
+    entries: Vec<E>,
 }
 
 #[cfg(test)]
@@ -342,11 +346,29 @@ impl Storage {
     /// A single frame records both truncation and replacement. A crash cannot
     /// expose a truncated prefix without its replacement entries.
     pub fn append(&self, from: u64, entries: &[Entry]) -> Result<()> {
+        self.append_frame(from, entries, Vec::new())
+    }
+
+    pub(crate) fn append_prepared(&self, from: u64, entries: &[PreparedEntry]) -> Result<()> {
+        let command_bytes: usize = entries.iter().map(|entry| entry.command_bytes).sum();
+        let bytes = Vec::with_capacity(command_bytes + 64 + entries.len() * 64);
+        self.append_frame(from, entries, bytes)
+    }
+
+    fn append_frame(
+        &self,
+        from: u64,
+        entries: &[impl Borrow<Entry>],
+        mut bytes: Vec<u8>,
+    ) -> Result<()> {
         let mutation = Mutation {
             from,
-            entries: entries.iter().map(StoredEntry::from).collect(),
+            entries: entries
+                .iter()
+                .map(|entry| StoredEntry::from(entry.borrow()))
+                .collect(),
         };
-        let bytes = serde_json::to_vec(&mutation)?;
+        serde_json::to_writer(&mut bytes, &mutation)?;
         ensure!(bytes.len() <= MAX_FRAME_BYTES, "log mutation too large");
         let length = (bytes.len() as u32).to_le_bytes();
         let mut header = [0u8; 12];
@@ -394,7 +416,7 @@ impl Storage {
                 crc32fast::hash(&bytes) == u32::from_le_bytes(header[8..12].try_into().unwrap()),
                 "corrupt log frame at offset {offset}"
             );
-            let mutation: Mutation =
+            let mutation: Mutation<StoredEntry> =
                 serde_json::from_slice(&bytes).context("invalid log mutation")?;
             let entries = mutation
                 .entries
