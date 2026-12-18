@@ -59,6 +59,8 @@ async fn run() -> Result<()> {
     let http_listener = TcpListener::bind(config.http_bind)
         .await
         .context("binding HTTP listener")?;
+    // Advertise the actual HTTP port even when the OS selected it.
+    config.http_bind = http_listener.local_addr()?;
     let (node, sender, status) = if args.in_memory {
         Node::new_in_memory(config.clone()).await?
     } else {

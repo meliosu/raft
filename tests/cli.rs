@@ -88,21 +88,52 @@ fn in_memory_binary_reads_config_and_commits_without_a_state_directory() {
         );
         if let Ok((status, response)) = request(address, "POST", "/query", payload) {
             if status == 200 {
-                assert_eq!(response, expected);
+                assert_eq!(response, json!({"leader_log_index":2}));
                 break;
             }
-            assert_eq!(status, 409);
+            assert_eq!((status, response), (503, json!({"error":"leader_unknown"})));
         }
         assert!(Instant::now() < deadline, "node did not become leader");
         sleep(Duration::from_millis(10));
     }
     assert_eq!(
         request(address, "GET", "/query?key=example", "").unwrap(),
-        (200, expected.clone())
+        (200, expected)
+    );
+    assert_eq!(
+        request(
+            address,
+            "POST",
+            "/cas",
+            r#"{"key":"example","expected":{"ok":true},"new":null}"#
+        )
+        .unwrap(),
+        (200, json!({"leader_log_index":3}))
+    );
+    assert_eq!(
+        request(address, "GET", "/query?key=example", "").unwrap(),
+        (200, json!({"key":"example","value":null}))
+    );
+    let large =
+        json!({"key":"large","value":{"enabled":false,"items":["x".repeat(3 * 1024 * 1024)]}});
+    assert_eq!(
+        request(address, "POST", "/query", &large.to_string()).unwrap(),
+        (200, json!({"leader_log_index":4}))
+    );
+    assert_eq!(
+        request(address, "GET", "/query?key=large", "").unwrap(),
+        (200, large.clone())
     );
     assert_eq!(
         request(address, "GET", "/log", "").unwrap(),
-        (200, json!([expected]))
+        (
+            200,
+            json!([
+                {"op":"query","key":"example","value":{"ok":true}},
+                {"op":"cas","key":"example","expected":{"ok":true},"new":null},
+                {"op":"query","key":"large","value":large["value"]}
+            ])
+        )
     );
     drop(child);
     assert!(!state.exists());

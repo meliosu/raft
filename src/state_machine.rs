@@ -1,5 +1,9 @@
 //! Deterministic application state, separate from Raft's log and transport.
-use std::fmt;
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -31,12 +35,17 @@ impl std::error::Error for CommandError {}
 /// implementation/schema. Methods must be deterministic, fast, and free of
 /// external side effects: durable recovery rebuilds state by replaying the log.
 pub trait StateMachine: Send {
+    /// Attach leader metadata before validation and replication. Never called on replay.
+    fn prepare(&self, _command: &mut Value, _context: ProposalContext) -> Result<(), CommandError> {
+        Ok(())
+    }
+
     /// Check syntax/schema, not current state: other commands may be pending.
     /// Rejection here prevents the command from entering the log.
     fn validate(&self, command: &Value) -> Result<(), CommandError>;
 
     /// Apply one committed command. An error is a deterministic rejection:
-    /// leave state unchanged, but consume the log entry and continue.
+    /// skip the requested mutation, but consume the entry and advance replicated time.
     fn apply(&mut self, command: &Value) -> Result<(), CommandError>;
 
     /// An owned snapshot, taken only when a client needs its application result.
@@ -48,16 +57,117 @@ pub trait StateMachine: Send {
     }
 }
 
-/// A JSON key-value store. Applying a write replaces the previous value.
+/// Metadata available when the leader accepts a proposal. Elapsed time starts
+/// only after the current term's no-op and all inherited entries have applied.
+pub struct ProposalContext {
+    pub term: u64,
+    pub index: u64,
+    pub leader_elapsed: Option<Duration>,
+}
+
 #[derive(Default)]
 pub struct KeyValueStore {
     values: Map<String, Value>,
+    leases: HashMap<String, LeaseSlot>,
 }
 
-#[derive(Serialize)]
-pub(crate) struct KeyValueCommand<'a> {
-    pub key: &'a str,
-    pub value: &'a Value,
+#[derive(Default)]
+struct LeaseSlot {
+    active: Option<Lease>,
+    retired: HashSet<String>,
+}
+
+struct Lease {
+    owner: String,
+    version: u64,
+    term: u64,
+    start_ns: u64,
+    ttl_ns: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Stamp {
+    term: u64,
+    elapsed_ns: u64,
+    version: u64,
+}
+
+impl LeaseSlot {
+    fn retire(&mut self) {
+        if let Some(lease) = self.active.take() {
+            self.retired.insert(lease.owner);
+        }
+    }
+
+    fn apply(&mut self, owner: &str, ttl: Option<f64>, stamp: Stamp) -> Result<(), CommandError> {
+        // Only replicated time advances expiration. In a new term conservatively
+        // wait the entire inherited TTL from the new leader's apply barrier.
+        if self.active.as_ref().is_some_and(|lease| {
+            let start = if lease.term == stamp.term {
+                lease.start_ns
+            } else {
+                0
+            };
+            stamp.elapsed_ns.saturating_sub(start) >= lease.ttl_ns
+        }) {
+            self.retire();
+        }
+
+        let retired = || CommandError::new("owner_retired", "No active lease for this token");
+        if let Some(ttl) = ttl {
+            if self.retired.contains(owner) {
+                return Err(retired());
+            }
+            if self
+                .active
+                .as_ref()
+                .is_some_and(|lease| lease.owner != owner)
+            {
+                return Err(CommandError::new(
+                    "lease_held",
+                    "Lease held by another owner",
+                ));
+            }
+            self.active = Some(Lease {
+                owner: owner.to_owned(),
+                version: stamp.version,
+                term: stamp.term,
+                start_ns: stamp.elapsed_ns,
+                ttl_ns: (ttl * 1e9).ceil().max(1.0) as u64,
+            });
+        } else {
+            let lease = self
+                .active
+                .as_ref()
+                .filter(|lease| lease.owner == owner)
+                .ok_or_else(retired)?;
+            if lease.version != stamp.version {
+                return Err(CommandError::new(
+                    "lease_changed",
+                    "Lease changed before release",
+                ));
+            }
+            self.retire();
+        }
+        Ok(())
+    }
+}
+
+pub(crate) enum KeyValueCommand<'a> {
+    Put {
+        key: &'a str,
+        value: &'a Value,
+    },
+    Cas {
+        key: &'a str,
+        expected: &'a Value,
+        new: &'a Value,
+    },
+    Lease {
+        key: &'a str,
+        owner: &'a str,
+        ttl: Option<f64>,
+    },
 }
 
 pub(crate) struct KeyValueValidationError {
@@ -67,7 +177,7 @@ pub(crate) struct KeyValueValidationError {
 }
 
 impl<'a> KeyValueCommand<'a> {
-    pub fn parse(command: &'a Value) -> Result<Self, KeyValueValidationError> {
+    pub fn parse(op: &str, command: &'a Value) -> Result<Self, KeyValueValidationError> {
         let fields = command.as_object().ok_or(KeyValueValidationError {
             field: None,
             code: "object_type",
@@ -80,13 +190,82 @@ impl<'a> KeyValueCommand<'a> {
                 message: "Field required",
             })
         };
-        let key = required("key")?.as_str().ok_or(KeyValueValidationError {
-            field: Some("key"),
-            code: "string_type",
-            message: "Key must be a string",
-        })?;
-        let value = required("value")?;
-        Ok(Self { key, value })
+        let string = |field, nonempty| {
+            let s = required(field)?.as_str().ok_or(KeyValueValidationError {
+                field: Some(field),
+                code: "string_type",
+                message: "Input must be a string",
+            })?;
+            if nonempty && s.is_empty() {
+                return Err(KeyValueValidationError {
+                    field: Some(field),
+                    code: "string_too_short",
+                    message: "Input must have at least 1 character",
+                });
+            }
+            Ok(s)
+        };
+        let key = string("key", matches!(op, "lock" | "release"))?;
+        match op {
+            "query" => Ok(Self::Put {
+                key,
+                value: required("value")?,
+            }),
+            "cas" => Ok(Self::Cas {
+                key,
+                expected: required("expected")?,
+                new: required("new")?,
+            }),
+            "lock" | "release" => {
+                let owner = string("owner_id", true)?;
+                let ttl = if op == "lock" {
+                    Some(
+                        required("ttl")?
+                            .as_f64()
+                            .filter(|t| *t > 0.0 && *t <= 86400.0)
+                            .ok_or(KeyValueValidationError {
+                                field: Some("ttl"),
+                                code: "value_error",
+                                message: "TTL must be a number in (0, 86400]",
+                            })?,
+                    )
+                } else {
+                    None
+                };
+                Ok(Self::Lease { key, owner, ttl })
+            }
+            _ => Err(KeyValueValidationError {
+                field: Some("op"),
+                code: "value_error",
+                message: "Unknown operation",
+            }),
+        }
+    }
+
+    // Only the route selects the operation. Never copy client-supplied log
+    // metadata into the proposal. Keep the original format for plain writes.
+    pub fn normalize(op: &str, mut body: Value) -> Result<Value, KeyValueValidationError> {
+        let fields: &[&str] = match KeyValueCommand::parse(op, &body)? {
+            KeyValueCommand::Put { .. } => &["key", "value"],
+            KeyValueCommand::Cas { .. } => &["key", "expected", "new"],
+            KeyValueCommand::Lease { ttl: Some(_), .. } => &["key", "owner_id", "ttl"],
+            KeyValueCommand::Lease { ttl: None, .. } => &["key", "owner_id"],
+        };
+        // Keep the parsed values in place, especially for large payloads.
+        body.as_object_mut()
+            .unwrap()
+            .retain(|field, _| fields.contains(&field.as_str()));
+        if op != "query" {
+            body["op"] = Value::String(op.to_owned());
+        }
+        Ok(body)
+    }
+
+    fn decode(command: &'a Value) -> Result<Self, CommandError> {
+        Ok(Self::parse(
+            command["op"].as_str().unwrap_or("query"),
+            command,
+        )?)
     }
 }
 
@@ -96,15 +275,65 @@ impl From<KeyValueValidationError> for CommandError {
     }
 }
 
+fn stamp(command: &Value) -> Result<Stamp, CommandError> {
+    Stamp::deserialize(&command["stamp"])
+        .map_err(|_| CommandError::new("invalid_command", "Invalid lease metadata"))
+}
+
 impl StateMachine for KeyValueStore {
+    fn prepare(&self, command: &mut Value, context: ProposalContext) -> Result<(), CommandError> {
+        if let KeyValueCommand::Lease { key, ttl, .. } = KeyValueCommand::decode(command)? {
+            let elapsed = context.leader_elapsed.ok_or_else(|| {
+                CommandError::new("leader_not_ready", "Leader has not applied its no-op")
+            })?;
+            // Guard release against a renewal already in flight but not applied.
+            let version = if ttl.is_some() {
+                context.index
+            } else {
+                self.leases
+                    .get(key)
+                    .and_then(|slot| slot.active.as_ref())
+                    .map_or(0, |lease| lease.version)
+            };
+            command["stamp"] = json!(Stamp {
+                term: context.term,
+                elapsed_ns: elapsed.as_nanos() as u64,
+                version,
+            });
+        }
+        Ok(())
+    }
+
     fn validate(&self, command: &Value) -> Result<(), CommandError> {
-        KeyValueCommand::parse(command)?;
+        if let KeyValueCommand::Lease { .. } = KeyValueCommand::decode(command)? {
+            stamp(command)?;
+        }
         Ok(())
     }
 
     fn apply(&mut self, command: &Value) -> Result<(), CommandError> {
-        let KeyValueCommand { key, value } = KeyValueCommand::parse(command)?;
-        self.values.insert(key.to_owned(), value.clone());
+        match KeyValueCommand::decode(command)? {
+            KeyValueCommand::Put { key, value } => {
+                self.values.insert(key.to_owned(), value.clone());
+            }
+            KeyValueCommand::Cas { key, expected, new } => {
+                let value = self
+                    .values
+                    .get_mut(key)
+                    .ok_or_else(|| CommandError::new("not_found", "Key does not exist"))?;
+                if !json_equal(value, expected) {
+                    return Err(CommandError::new("mismatch", "Value does not match"));
+                }
+                *value = new.clone();
+            }
+            KeyValueCommand::Lease { key, owner, ttl } => {
+                let stamp = stamp(command)?;
+                self.leases
+                    .entry(key.to_owned())
+                    .or_default()
+                    .apply(owner, ttl, stamp)?;
+            }
+        }
         Ok(())
     }
 
@@ -114,6 +343,31 @@ impl StateMachine for KeyValueStore {
 
     fn get(&self, key: &str) -> Option<&Value> {
         self.values.get(key)
+    }
+}
+
+// JSON has one number type. Compare integral floats to integers exactly,
+// without rounding large integers to the nearest representable float.
+fn json_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) if x.is_f64() != y.is_f64() => {
+            let (float, integer) = if x.is_f64() { (x, y) } else { (y, x) };
+            let f = float.as_f64().unwrap();
+            let i = integer
+                .as_i64()
+                .map(i128::from)
+                .or_else(|| integer.as_u64().map(i128::from));
+            f.fract() == 0.0 && i == Some(f as i128)
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| json_equal(a, b))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, a)| y.get(k).is_some_and(|b| json_equal(a, b)))
+        }
+        _ => a == b,
     }
 }
 
@@ -168,6 +422,48 @@ impl StateMachine for Counter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cas_compares_nested_json_and_preserves_values_on_mismatch() {
+        let mut store = KeyValueStore::default();
+        let original = json!({"a":[1,true,null],"b":9007199254740993_u64});
+        store.apply(&json!({"key":"","value":original})).unwrap();
+        for wrong in [
+            json!({"b":9007199254740993_u64,"a":[true,1,null]}),
+            json!({"b":9007199254740993_u64,"a":[1,1,null]}),
+            json!({"b":9007199254740992.0,"a":[1,true,null]}),
+            json!({"a":[1,true,null]}),
+        ] {
+            let cmd = json!({"op":"cas","key":"","expected":wrong,"new":null});
+            assert_eq!(store.apply(&cmd).unwrap_err().code, "mismatch");
+            assert_eq!(store.get(""), Some(&original));
+        }
+        let expected = json!({"b":9007199254740993_u64,"a":[1.0,true,null]});
+        store
+            .apply(&json!({"op":"cas","key":"","expected":expected,"new":null}))
+            .unwrap();
+        assert_eq!(store.get(""), Some(&Value::Null));
+    }
+
+    #[test]
+    fn a_release_prepared_before_a_pending_renewal_cannot_revoke_it() {
+        let mut store = KeyValueStore::default();
+        let context = |index| ProposalContext {
+            term: 1,
+            index,
+            leader_elapsed: Some(Duration::from_millis(index)),
+        };
+        let mut lock = json!({"op":"lock","key":"k","owner_id":"a","ttl":1});
+        store.prepare(&mut lock, context(2)).unwrap();
+        store.apply(&lock).unwrap();
+        store.prepare(&mut lock, context(3)).unwrap();
+        let mut release = json!({"op":"release","key":"k","owner_id":"a"});
+        store.prepare(&mut release, context(4)).unwrap();
+        store.apply(&lock).unwrap();
+        assert_eq!(store.apply(&release).unwrap_err().code, "lease_changed");
+        store.prepare(&mut release, context(5)).unwrap();
+        store.apply(&release).unwrap();
+    }
 
     #[test]
     fn increments_decrements_below_zero_and_resets() {

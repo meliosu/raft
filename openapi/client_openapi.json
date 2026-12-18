@@ -1,17 +1,21 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "FastAPI",
+    "title": "Распределённое KV-хранилище — клиентский API",
+    "description": "Контракт совместимости: чтение и запись JSON-значений, атомарное\nсравнение с заменой и эксклюзивная аренда ключей. Пространства имён данных и аренд\nнезависимы. Ответ `200` на POST подтверждает применение операции.\n\n**Перенаправления и повторы.** При `307` клиент может обратиться к известному узлу\nкластера по `Location`, сохранив метод и тело. Таймаут клиента или `503 apply_timeout`\nне означает отмену операции. Не повторяйте POST автоматически после таймаута или 5xx.\n\n**Аренда.** Для нового захвата используйте новый случайный `owner_id`. Не передавайте\nего другим клиентам и не выполняйте параллельные запросы с одним токеном. Смена\nлидера не должна выдавать действующую аренду другому владельцу раньше срока;\nдоступность ключа для следующего захвата при этом может задержаться.\n\nПеред первой отправкой `/lock` отметьте время по локальным монотонным часам.\nРаботу можно начать только после `200` и нужно прекратить до `время отправки + ttl`;\nпереадресация не начинает отсчёт заново. Для непрерывного продления ответ должен\nпоступить также до прежнего дедлайна. Прекратите работу до `/release`.\nПосле освобождения, истечения или неопределённого ответа не используйте токен снова.\nАренда сама по себе не блокирует запоздалые действия во внешней системе.\n",
     "version": "0.1.0"
   },
   "paths": {
     "/query": {
       "post": {
-        "summary": "Post",
+        "tags": [
+          "KV"
+        ],
+        "summary": "Записать значение",
+        "description": "Безусловная запись. 200 возвращает индекс применённой записи.",
         "operationId": "post_query_post",
         "requestBody": {
           "required": true,
-          "description": "JSON request bodies, including whitespace, are limited to 1 GiB (1,073,741,824 bytes).",
           "content": {
             "application/json": {
               "schema": {
@@ -25,12 +29,64 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/HashtableWriteOutput"
+                }
               }
             }
           },
-          "413": {
-            "description": "Request body exceeds 1 GiB"
+          "307": {
+            "description": "Запрос не выполнен этим узлом. Повторите тот же метод и тело по Location.",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string",
+                  "format": "uri"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Применение не подтверждено (entry_lost). Не считайте операцию успешной.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "entry_lost"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "leader_unknown: запрос не принят; apply_timeout: результат неизвестен.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "apply_timeout"
+                }
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
@@ -41,11 +97,36 @@
                 }
               }
             }
+          },
+          "413": {
+            "description": "payload_too_large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "payload_too_large"
+                }
+              }
+            }
           }
         }
       },
       "get": {
-        "summary": "Get",
+        "tags": [
+          "KV"
+        ],
+        "summary": "Прочитать значение",
+        "description": "Линеаризуемое чтение не гарантируется: при разбиении сети значение может быть устаревшим. Сохранённый null возвращается с 200, отсутствие ключа — с 404.",
         "operationId": "get_query_get",
         "parameters": [
           {
@@ -72,6 +153,59 @@
               }
             }
           },
+          "307": {
+            "description": "Запрос не выполнен этим узлом. Повторите тот же метод и тело по Location.",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string",
+                  "format": "uri"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ключ отсутствует. Это не JSON null.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "not_found"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Узел не знает лидера.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "leader_unknown"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -85,10 +219,442 @@
         }
       }
     },
+    "/cas": {
+      "post": {
+        "tags": [
+          "KV"
+        ],
+        "summary": "Сравнить и заменить",
+        "description": "Сравнение и замена атомарны. expected и new обязательны. Отсутствующий ключ не создаётся. expected=null соответствует только сохранённому null. Порядок полей объекта не важен, порядок элементов массива важен; логические значения отличаются от чисел.",
+        "operationId": "cas_cas_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HashtableCASInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HashtableWriteOutput"
+                }
+              }
+            }
+          },
+          "307": {
+            "description": "Запрос не выполнен этим узлом. Повторите тот же метод и тело по Location.",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string",
+                  "format": "uri"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Применение не подтверждено (entry_lost). Не считайте операцию успешной.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ]
+                },
+                "example": {
+                  "error": "entry_lost"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "leader_unknown: запрос не принят; apply_timeout: результат неизвестен.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ]
+                },
+                "example": {
+                  "error": "apply_timeout"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ключ отсутствует. Это не JSON null.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ]
+                },
+                "example": {
+                  "error": "not_found"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "expected не совпало; значение не изменено.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ]
+                },
+                "example": {
+                  "error": "mismatch"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "payload_too_large"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lock": {
+      "post": {
+        "tags": [
+          "Аренда"
+        ],
+        "summary": "Захватить или продлить аренду",
+        "description": "TTL в секундах. Свободный ключ захватывается, действующая аренда того же владельца получает новый TTL. 200 — запись применена. См. правила дедлайнов выше.",
+        "operationId": "acquireLease",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LockInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HashtableWriteOutput"
+                }
+              }
+            }
+          },
+          "307": {
+            "description": "Запрос не выполнен этим узлом. Повторите тот же метод и тело по Location.",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string",
+                  "format": "uri"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Применение не подтверждено (entry_lost). Не считайте операцию успешной.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ]
+                },
+                "example": {
+                  "error": "entry_lost"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "leader_unknown / leader_not_ready: команда не принята; apply_timeout: исход неизвестен. Не повторять POST автоматически.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ]
+                },
+                "example": {
+                  "error": "apply_timeout"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "lease_held: занят другим владельцем; owner_retired: истёкший или освобождённый токен.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ]
+                },
+                "example": {
+                  "error": "lease_held"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "payload_too_large"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/release": {
+      "post": {
+        "tags": [
+          "Аренда"
+        ],
+        "summary": "Освободить свою аренду",
+        "description": "200 — освобождение применено. Повтор не идемпотентен по статусу ответа.",
+        "operationId": "releaseLease",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReleaseInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HashtableWriteOutput"
+                }
+              }
+            }
+          },
+          "307": {
+            "description": "Запрос не выполнен этим узлом. Повторите тот же метод и тело по Location.",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string",
+                  "format": "uri"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Применение не подтверждено (entry_lost). Не считайте операцию успешной.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ]
+                },
+                "example": {
+                  "error": "entry_lost"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "leader_unknown / leader_not_ready: команда не принята; apply_timeout: исход неизвестен. Не повторять POST автоматически.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ]
+                },
+                "example": {
+                  "error": "apply_timeout"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "owner_retired: нет действующей аренды этого владельца; lease_changed: версия изменилась, освобождение не выполнено.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ]
+                },
+                "example": {
+                  "error": "owner_retired"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "payload_too_large"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/log": {
       "get": {
-        "summary": "Get Log",
-        "description": "(новое) Отдаёт список всех пользовательских команд (HashtablePost) из raft-лога\nузла, в порядке их индекса в логе. Служебные NoOp-записи (добавляются лидером\nсразу после избрания) в список не включаются.",
+        "summary": "Прочитать локальный журнал предложенных команд",
+        "description": "Команды query, cas, lock и release в порядке индекса локального журнала любого узла, без служебных NoOp. Включает неподтверждённые записи и команды с невыполненными условиями. Наличие записи не подтверждает успех операции. Поле owner_id содержит токен целиком. Ограничьте доступ к журналу доверенными клиентами.",
         "operationId": "get_log_log_get",
         "responses": {
           "200": {
@@ -96,11 +662,63 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/HashtablePostOutput"
-                  },
                   "type": "array",
-                  "title": "Response Get Log Log Get"
+                  "items": {
+                    "$ref": "#/components/schemas/LogEntry"
+                  }
+                },
+                "example": [
+                  {
+                    "op": "query",
+                    "key": "k",
+                    "value": false
+                  },
+                  {
+                    "op": "cas",
+                    "key": "k",
+                    "expected": false,
+                    "new": null
+                  },
+                  {
+                    "op": "lock",
+                    "key": "k",
+                    "owner_id": "example-token",
+                    "ttl": 2.5
+                  },
+                  {
+                    "op": "release",
+                    "key": "k",
+                    "owner_id": "example-token"
+                  }
+                ]
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "unavailable"
                 }
               }
             }
@@ -124,6 +742,27 @@
         "type": "object",
         "title": "HTTPValidationError"
       },
+      "HashtableCASInput": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "title": "Key"
+          },
+          "expected": {
+            "$ref": "#/components/schemas/JsonValue"
+          },
+          "new": {
+            "$ref": "#/components/schemas/JsonValue"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "expected",
+          "new"
+        ],
+        "title": "HashtableCASInput"
+      },
       "HashtablePostInput": {
         "properties": {
           "key": {
@@ -131,33 +770,14 @@
             "title": "Key"
           },
           "value": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "number"
-              },
-              {
-                "type": "boolean"
-              },
-              {
-                "items": {},
-                "type": "array"
-              },
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Value"
+            "$ref": "#/components/schemas/JsonValue"
           }
         },
         "type": "object",
-        "required": ["key", "value"],
+        "required": [
+          "key",
+          "value"
+        ],
         "title": "HashtablePostInput"
       },
       "HashtablePostOutput": {
@@ -167,35 +787,83 @@
             "title": "Key"
           },
           "value": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "number"
-              },
-              {
-                "type": "boolean"
-              },
-              {
-                "items": {},
-                "type": "array"
-              },
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Value"
+            "$ref": "#/components/schemas/JsonValue"
           }
         },
         "type": "object",
-        "required": ["key", "value"],
+        "required": [
+          "key",
+          "value"
+        ],
         "title": "HashtablePostOutput",
-        "description": "Ответ на чтение ключа и элемент списка лога (GET /query, GET /log)."
+        "description": "Прочитанная пара ключ–значение. Поле value обязательно и может содержать JSON null."
+      },
+      "HashtableWriteOutput": {
+        "properties": {
+          "leader_log_index": {
+            "type": "integer",
+            "title": "Leader Log Index",
+            "description": "Индекс применённой операции. Не является дедлайном аренды или токеном для защиты внешнего ресурса."
+          }
+        },
+        "type": "object",
+        "required": [
+          "leader_log_index"
+        ],
+        "title": "HashtableWriteOutput"
+      },
+      "JsonValue": {},
+      "LockInput": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Key",
+            "description": "Имя блокировки, независимо от одноимённого KV-ключа."
+          },
+          "owner_id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Owner Id",
+            "description": "Уникальный токен одного захвата. Используйте тот же токен только для продления или освобождения этой аренды."
+          },
+          "ttl": {
+            "type": "number",
+            "maximum": 86400.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Ttl",
+            "description": "TTL в секундах, максимум сутки"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "owner_id",
+          "ttl"
+        ],
+        "title": "LockInput"
+      },
+      "ReleaseInput": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Key",
+            "description": "Имя блокировки, независимо от одноимённого KV-ключа."
+          },
+          "owner_id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Owner Id",
+            "description": "Уникальный токен одного захвата. Используйте тот же токен только для продления или освобождения этой аренды."
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "owner_id"
+        ],
+        "title": "ReleaseInput"
       },
       "ValidationError": {
         "properties": {
@@ -230,8 +898,113 @@
           }
         },
         "type": "object",
-        "required": ["loc", "msg", "type"],
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
         "title": "ValidationError"
+      },
+      "QueryLogEntry": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/HashtablePostInput"
+          },
+          {
+            "type": "object",
+            "required": [
+              "op"
+            ],
+            "properties": {
+              "op": {
+                "type": "string",
+                "const": "query"
+              }
+            }
+          }
+        ]
+      },
+      "CasLogEntry": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/HashtableCASInput"
+          },
+          {
+            "type": "object",
+            "required": [
+              "op"
+            ],
+            "properties": {
+              "op": {
+                "type": "string",
+                "const": "cas"
+              }
+            }
+          }
+        ]
+      },
+      "LockLogEntry": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/LockInput"
+          },
+          {
+            "type": "object",
+            "required": [
+              "op"
+            ],
+            "properties": {
+              "op": {
+                "type": "string",
+                "const": "lock"
+              }
+            }
+          }
+        ]
+      },
+      "ReleaseLogEntry": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ReleaseInput"
+          },
+          {
+            "type": "object",
+            "required": [
+              "op"
+            ],
+            "properties": {
+              "op": {
+                "type": "string",
+                "const": "release"
+              }
+            }
+          }
+        ]
+      },
+      "LogEntry": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/QueryLogEntry"
+          },
+          {
+            "$ref": "#/components/schemas/CasLogEntry"
+          },
+          {
+            "$ref": "#/components/schemas/LockLogEntry"
+          },
+          {
+            "$ref": "#/components/schemas/ReleaseLogEntry"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "op",
+          "mapping": {
+            "query": "#/components/schemas/QueryLogEntry",
+            "cas": "#/components/schemas/CasLogEntry",
+            "lock": "#/components/schemas/LockLogEntry",
+            "release": "#/components/schemas/ReleaseLogEntry"
+          }
+        }
       }
     }
   }

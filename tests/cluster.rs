@@ -52,7 +52,7 @@ async fn request(
     let response = app.oneshot(request).await.unwrap();
     let status = response.status();
     let json = serde_json::from_slice(
-        &to_bytes(response.into_body(), 8 * 1024 * 1024)
+        &to_bytes(response.into_body(), 16 * 1024 * 1024)
             .await
             .unwrap(),
     )
@@ -150,6 +150,7 @@ impl Cluster {
             .map(|(i, listener)| Config {
                 node_id: Some(i as u64 + 1),
                 grpc_bind: listener.local_addr().unwrap(),
+                http_bind: format!("127.0.0.1:{}", 8081 + i).parse().unwrap(),
                 data_dir: dir.path().join(format!("node-{}", i + 1)),
                 nodes: peers.clone(),
                 heartbeat_interval_ms: 40,
@@ -377,11 +378,11 @@ async fn replicates_batches_catches_up_offline_follower_and_recovers_cluster() {
             page.entries[(proposal.index - 1) as usize].command,
             Some(command.clone())
         );
-        assert_eq!(
-            request(cluster.api(i), "GET", "/query?key=count", None).await,
-            (StatusCode::OK, json!({"key":"count","value":70}))
-        );
     }
+    assert_eq!(
+        request(cluster.api(new_leader), "GET", "/query?key=count", None).await,
+        (StatusCode::OK, json!({"key":"count","value":70}))
+    );
     cluster.shutdown().await;
 }
 
@@ -395,47 +396,67 @@ async fn large_rest_write_survives_slow_replication_follower_catchup_and_restart
     cluster.stop(lagging).await;
     // Longer than both the normal RPC timeout and election timeout.
     cluster.slow_large_append_ms.store(950, Ordering::SeqCst);
-    let pair = json!({"key":"large","value":"x".repeat(5 * 1024 * 1024)});
-    assert_eq!(
-        timeout(
-            Duration::from_secs(10),
-            request(cluster.api(leader), "POST", "/query", Some(pair.clone())),
-        )
-        .await
-        .unwrap(),
-        (StatusCode::OK, pair.clone())
-    );
+    let pair =
+        json!({"key":"large","value":{"payload":"x".repeat(5 * 1024 * 1024),"enabled":true}});
+    let logged_pair = json!({"op":"query","key":"large","value":pair["value"]});
+    let index = timeout(
+        Duration::from_secs(10),
+        write(cluster.api(leader), "/query", pair.clone()),
+    )
+    .await
+    .unwrap();
     let page = cluster.logs(leader).await;
     assert_eq!(page.current_term, term);
-    cluster.caught_up(page.last_log_index).await;
+    assert_eq!(page.last_log_index, index);
+    cluster.caught_up(index).await;
     assert_eq!(
-        request(cluster.api(follower), "GET", "/query?key=large", None).await,
+        request(cluster.api(leader), "GET", "/query?key=large", None).await,
         (StatusCode::OK, pair.clone())
+    );
+    assert_eq!(
+        request(cluster.api(follower), "GET", "/log", None).await,
+        (StatusCode::OK, json!([logged_pair]))
     );
 
     cluster.slow_large_append_ms.store(0, Ordering::SeqCst);
     cluster.start(lagging).await;
-    cluster.caught_up(page.last_log_index).await;
+    cluster.caught_up(index).await;
     assert_eq!(
         request(cluster.api(lagging), "GET", "/log", None).await,
-        (StatusCode::OK, json!([pair]))
+        (StatusCode::OK, json!([logged_pair]))
     );
-
+    let replacement = json!({"nested":[false,{"payload":"y".repeat(3 * 1024 * 1024)}]});
+    let cas_index = timeout(
+        Duration::from_secs(15),
+        write(
+            cluster.api(leader),
+            "/cas",
+            json!({
+                "key":"large", "expected":pair["value"], "new":replacement
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    cluster.caught_up(cas_index).await;
     cluster.shutdown().await;
     for i in 0..3 {
         cluster.start(i).await;
     }
     let new_leader = cluster.leader_at_least(term + 1).await;
-    cluster.caught_up(page.last_log_index + 1).await;
+    cluster.caught_up(cas_index + 1).await;
     assert_eq!(
-        request(
-            cluster.api((new_leader + 1) % 3),
-            "GET",
-            "/query?key=large",
-            None
+        request(cluster.api(new_leader), "GET", "/query?key=large", None).await,
+        (StatusCode::OK, json!({"key":"large","value":replacement}))
+    );
+    assert_eq!(
+        request(cluster.api(new_leader), "GET", "/log", None).await,
+        (
+            StatusCode::OK,
+            json!([logged_pair, {
+                "op":"cas","key":"large","expected":pair["value"],"new":replacement
+            }])
         )
-        .await,
-        (StatusCode::OK, pair)
     );
     cluster.shutdown().await;
 }
@@ -479,12 +500,38 @@ async fn check_partition_recovery(in_memory: bool) {
         Err(oneshot::error::TryRecvError::Empty)
     ));
     assert_eq!(
-        request(cluster.api(old), "GET", "/log", None).await,
-        (StatusCode::OK, json!([base_command, uncommitted]))
+        page.entries.last().unwrap().command.as_ref(),
+        Some(&uncommitted)
     );
     assert_eq!(
         request(cluster.api(old), "GET", "/query?key=discarded", None).await,
-        (StatusCode::OK, json!({"key":"discarded","value":null}))
+        (StatusCode::NOT_FOUND, json!({"error":"not_found"}))
+    );
+    // A CAS that matches the isolated leader's state must still wait for quorum.
+    let cas = tokio::spawn(request(
+        cluster.api(old),
+        "POST",
+        "/cas",
+        Some(json!({"key":"value","expected":1,"new":99})),
+    ));
+    timeout(Duration::from_secs(2), async {
+        while cluster.logs(old).await.last_log_index < base.index + 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!cas.is_finished());
+    assert_eq!(
+        request(cluster.api(old), "GET", "/log", None).await,
+        (
+            StatusCode::OK,
+            json!([
+                {"op":"query","key":"value","value":1},
+                {"op":"query","key":"discarded","value":7},
+                {"op":"cas","key":"value","expected":1,"new":99}
+            ])
+        )
     );
     let leader = cluster.leader_at_least(old_term + 1).await;
     let inherited = cluster
@@ -500,6 +547,10 @@ async fn check_partition_recovery(in_memory: bool) {
         Err(oneshot::error::TryRecvError::Empty)
     ));
     cluster.partition.store(0, Ordering::SeqCst);
+    assert_eq!(
+        cas.await.unwrap(),
+        (StatusCode::CONFLICT, json!({"error":"entry_lost"}))
+    );
     assert!(matches!(
         timeout(Duration::from_secs(5), receiver)
             .await
@@ -530,53 +581,67 @@ async fn check_partition_recovery(in_memory: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rest_writes_and_local_reads_on_every_node() {
+async fn followers_redirect_all_routes_to_the_leader_without_appending() {
     let mut cluster = Cluster::new(3).await;
     let leader = cluster.leader().await;
-    let first = json!({"key":"test","value":[1,true]});
-    let second = json!({"key":"test","value":true});
-    let third = json!({"key":"test","value":false});
-    for pair in [&first, &second, &third] {
-        assert_eq!(
-            request(cluster.api(leader), "POST", "/query", Some(pair.clone())).await,
-            (StatusCode::OK, pair.clone())
-        );
-    }
     let index = cluster.logs(leader).await.last_log_index;
-    let (status, _) = request(
-        cluster.api(leader),
-        "POST",
-        "/query",
-        Some(json!({"key":"test"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     cluster.caught_up(index).await;
-
-    for i in 0..3 {
-        assert_eq!(
-            request(cluster.api(i), "GET", "/log", None).await,
-            (StatusCode::OK, json!([first, second, third]))
-        );
-        assert_eq!(
-            request(cluster.api(i), "GET", "/query?key=test", None).await,
-            (StatusCode::OK, third.clone())
-        );
-        if i != leader {
-            assert_eq!(
-                request(cluster.api(i), "POST", "/query", Some(first.clone())).await,
-                (
-                    StatusCode::CONFLICT,
-                    json!({"error":"not_leader","leader_id":leader + 1})
+    for i in (0..3).filter(|&i| i != leader) {
+        for (method, path, body) in [
+            ("GET", "/query?key=a%2Bb%20c", Value::Null),
+            ("POST", "/query", json!({"key":"test","value":false})),
+            (
+                "POST",
+                "/cas",
+                json!({"key":"test","expected":false,"new":1}),
+            ),
+            (
+                "POST",
+                "/lock",
+                json!({"key":"test","owner_id":"a","ttl":1}),
+            ),
+            ("POST", "/release", json!({"key":"test","owner_id":"a"})),
+        ] {
+            let response = cluster
+                .api(i)
+                .oneshot(
+                    HttpRequest::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
                 )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+            assert_eq!(
+                response.headers()["location"],
+                format!("http://{}{path}", cluster.configs[leader].http_bind)
             );
         }
+        assert_eq!(cluster.logs(i).await.last_log_index, index);
     }
     cluster.shutdown().await;
 }
 
+async fn write(app: Router, path: &str, body: Value) -> u64 {
+    let (status, response) = request(app, "POST", path, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let index = response["leader_log_index"].as_u64().unwrap();
+    assert_eq!(response, json!({"leader_log_index":index}));
+    index
+}
+
+async fn rejected(app: Router, path: &str, body: Value, code: &str) {
+    assert_eq!(
+        request(app, "POST", path, Some(body)).await,
+        (StatusCode::PRECONDITION_FAILED, json!({"error":code}))
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_rest_writes_are_all_visible_in_the_unpaginated_log() {
+async fn concurrent_writes_acknowledge_the_exact_applied_entry() {
     let mut cluster = Cluster::with_memory(3, true).await;
     let leader = cluster.leader().await;
     let mut requests = JoinSet::new();
@@ -584,31 +649,294 @@ async fn concurrent_rest_writes_are_all_visible_in_the_unpaginated_log() {
     for n in 0..count {
         let app = cluster.api(leader);
         requests.spawn(async move {
-            let pair = json!({"key":"test","value":n});
-            assert_eq!(
-                request(app, "POST", "/query", Some(pair.clone())).await,
-                (StatusCode::OK, pair)
-            );
+            let index = write(app, "/query", json!({"key":"test","value":n})).await;
+            (index, n)
         });
     }
+    let mut applied = std::collections::BTreeMap::new();
     while let Some(result) = requests.join_next().await {
-        result.unwrap();
+        let (index, n) = result.unwrap();
+        assert!(applied.insert(index, n).is_none());
     }
-    let index = cluster.logs(leader).await.last_log_index;
-    cluster.caught_up(index).await;
-    let (status, entries) = request(cluster.api(leader), "GET", "/log", None).await;
-    assert_eq!(status, StatusCode::OK);
-    let entries = entries.as_array().unwrap();
-    let mut values: Vec<_> = entries
-        .iter()
-        .map(|pair| pair["value"].as_u64().unwrap())
+    let (&last, &value) = applied.last_key_value().unwrap();
+    cluster.caught_up(last).await;
+    let expected: Vec<_> = applied
+        .values()
+        .map(|n| json!({"op":"query","key":"test","value":n}))
         .collect();
-    values.sort_unstable();
-    assert_eq!(values, (0..count).collect::<Vec<_>>());
-    let follower = (leader + 1) % 3;
+    for i in 0..3 {
+        let (status, log) = request(cluster.api(i), "GET", "/log", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(log.as_array().unwrap(), &expected);
+    }
     assert_eq!(
-        request(cluster.api(follower), "GET", "/query?key=test", None).await,
-        (StatusCode::OK, entries.last().unwrap().clone())
+        request(cluster.api(leader), "GET", "/query?key=test", None).await,
+        (StatusCode::OK, json!({"key":"test","value":value}))
     );
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cas_checks_the_committed_value_and_replays_the_only_winner() {
+    let mut cluster = Cluster::new(3).await;
+    let leader = cluster.leader().await;
+    let app = cluster.api(leader);
+    let absent = (StatusCode::NOT_FOUND, json!({"error":"not_found"}));
+    assert_eq!(
+        request(
+            app.clone(),
+            "POST",
+            "/cas",
+            Some(json!({"key":"k","expected":null,"new":1}))
+        )
+        .await,
+        absent
+    );
+    assert_eq!(
+        request(app.clone(), "GET", "/query?key=k", None).await,
+        absent
+    );
+    let pair = json!({"key":"k","value":null});
+    let put = write(app.clone(), "/query", pair.clone()).await;
+    assert_eq!(
+        request(app.clone(), "GET", "/query?key=k", None).await,
+        (StatusCode::OK, pair)
+    );
+    let cas = write(
+        app.clone(),
+        "/cas",
+        json!({"key":"k","expected":null,"new":false}),
+    )
+    .await;
+    assert!(cas > put);
+    rejected(
+        app.clone(),
+        "/cas",
+        json!({"key":"k","expected":0,"new":null}),
+        "mismatch",
+    )
+    .await;
+
+    let mut tasks = JoinSet::new();
+    for n in 1..=24 {
+        let app = app.clone();
+        tasks.spawn(async move {
+            let result = request(
+                app,
+                "POST",
+                "/cas",
+                Some(json!({"key":"k","expected":false,"new":n})),
+            )
+            .await;
+            (n, result)
+        });
+    }
+    let mut winner = None;
+    while let Some(result) = tasks.join_next().await {
+        let (n, (status, response)) = result.unwrap();
+        if status == StatusCode::OK {
+            assert!(winner.replace(n).is_none());
+            let index = response["leader_log_index"].as_u64().unwrap();
+            let log = cluster.logs(leader).await;
+            assert_eq!(
+                log.entries[index as usize - 1].command.as_ref().unwrap()["new"],
+                n
+            );
+        } else {
+            assert_eq!(
+                (status, response),
+                (StatusCode::PRECONDITION_FAILED, json!({"error":"mismatch"}))
+            );
+        }
+    }
+    let winner = winner.unwrap();
+    cluster
+        .caught_up(cluster.logs(leader).await.last_log_index)
+        .await;
+    cluster.shutdown().await;
+    for i in 0..3 {
+        cluster.start(i).await;
+    }
+    let new_leader = cluster.leader().await;
+    let app = cluster.api(new_leader);
+    assert_eq!(
+        request(app.clone(), "GET", "/query?key=k", None).await,
+        (StatusCode::OK, json!({"key":"k","value":winner}))
+    );
+    write(app, "/cas", json!({"key":"k","expected":winner,"new":null})).await;
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leases_survive_leader_changes_and_do_not_block_kv() {
+    let mut cluster = Cluster::new(3).await;
+    let old = cluster.leader().await;
+    let app = cluster.api(old);
+    let owner = json!({"key":"k","owner_id":"a","ttl":86400});
+    let other = json!({"key":"k","owner_id":"b","ttl":10});
+    let index = write(app.clone(), "/lock", owner.clone()).await;
+    assert!(write(app.clone(), "/lock", owner.clone()).await > index);
+    write(app.clone(), "/query", json!({"key":"k","value":true})).await;
+    write(
+        app.clone(),
+        "/cas",
+        json!({"key":"k","expected":true,"new":"ok"}),
+    )
+    .await;
+    rejected(app, "/release", other.clone(), "owner_retired").await;
+    cluster.stop(old).await;
+    let new_leader = cluster.leader().await;
+    let app = cluster.api(new_leader);
+    // Wait for this term to commit before issuing lease requests.
+    write(
+        app.clone(),
+        "/cas",
+        json!({"key":"k","expected":"ok","new":null}),
+    )
+    .await;
+    rejected(app.clone(), "/lock", other.clone(), "lease_held").await;
+    write(app.clone(), "/release", owner.clone()).await;
+    rejected(app.clone(), "/release", owner.clone(), "owner_retired").await;
+    rejected(app.clone(), "/lock", owner.clone(), "owner_retired").await;
+    let last = write(app.clone(), "/lock", other.clone()).await;
+    cluster.start(old).await;
+    cluster.caught_up(last).await;
+    cluster.shutdown().await;
+    for i in 0..3 {
+        cluster.start(i).await;
+    }
+    let app = cluster.api(cluster.leader().await);
+    rejected(app.clone(), "/lock", owner, "owner_retired").await;
+    write(app, "/release", other).await;
+    cluster.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn renewal_replaces_fractional_ttl_and_expiry_retires_the_token() {
+    let mut cluster = Cluster::with_memory(1, true).await;
+    let app = cluster.api(cluster.leader().await);
+    let mut owner = json!({"key":"k","owner_id":"a","ttl":0.1});
+    let next = json!({"key":"k","owner_id":"b","ttl":1});
+    write(app.clone(), "/lock", owner.clone()).await;
+    tokio::time::advance(Duration::from_millis(80)).await;
+    owner["ttl"] = json!(0.25);
+    write(app.clone(), "/lock", owner.clone()).await;
+    tokio::time::advance(Duration::from_millis(249)).await;
+    rejected(app.clone(), "/lock", next.clone(), "lease_held").await;
+    tokio::time::advance(Duration::from_millis(1)).await;
+    rejected(app.clone(), "/lock", owner.clone(), "owner_retired").await;
+    write(app.clone(), "/lock", next).await;
+    rejected(app, "/release", owner, "owner_retired").await;
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_lock_requests_have_one_owner_and_log_all_tokens() {
+    let mut cluster = Cluster::with_memory(3, true).await;
+    let app = cluster.api(cluster.leader().await);
+    let mut requests = JoinSet::new();
+    for n in 0..16 {
+        let app = app.clone();
+        let body = json!({"key":"k","owner_id":format!("token-{n}"),"ttl":60});
+        requests.spawn(async move {
+            let response = request(app, "POST", "/lock", Some(body.clone())).await;
+            (body, response)
+        });
+    }
+    let mut winner = None;
+    while let Some(result) = requests.join_next().await {
+        let (body, (status, response)) = result.unwrap();
+        if status == StatusCode::OK {
+            assert!(winner.replace(body).is_none());
+        } else {
+            assert_eq!(
+                (status, response),
+                (
+                    StatusCode::PRECONDITION_FAILED,
+                    json!({"error":"lease_held"})
+                )
+            );
+        }
+    }
+    assert_eq!(
+        request(app.clone(), "GET", "/query?key=k", None).await,
+        (StatusCode::NOT_FOUND, json!({"error":"not_found"}))
+    );
+    let winner = winner.unwrap();
+    let last = write(app.clone(), "/release", winner.clone()).await;
+    cluster.caught_up(last).await;
+    let (status, log) = request(app, "GET", "/log", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = log.as_array().unwrap();
+    assert_eq!(entries.len(), 17);
+    for n in 0..16 {
+        assert!(entries[..16].contains(&json!({
+            "op":"lock","key":"k","owner_id":format!("token-{n}"),"ttl":60
+        })));
+    }
+    assert_eq!(entries[0]["owner_id"], winner["owner_id"]);
+    assert_eq!(
+        entries[16],
+        json!({"op":"release","key":"k","owner_id":winner["owner_id"]})
+    );
+    for i in 0..3 {
+        assert_eq!(
+            request(cluster.api(i), "GET", "/log", None).await,
+            (status, log.clone())
+        );
+    }
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn booleans_round_trip_in_values_objects_and_the_local_log() {
+    let mut cluster = Cluster::new(3).await;
+    let leader = cluster.leader().await;
+    let app = cluster.api(leader);
+    let mut history = vec![];
+    for value in [
+        json!(true),
+        json!(false),
+        json!({"enabled":true,"nested":[false,null]}),
+    ] {
+        let pair = json!({"key":"flag","value":value});
+        let index = write(app.clone(), "/query", pair.clone()).await;
+        assert_eq!(
+            request(app.clone(), "GET", "/query?key=flag", None).await,
+            (StatusCode::OK, pair.clone())
+        );
+        history.push(json!({"op":"query","key":"flag","value":value}));
+        cluster.caught_up(index).await;
+    }
+    rejected(
+        app.clone(),
+        "/cas",
+        json!({"key":"flag",
+        "expected":{"enabled":1,"nested":[false,null]},"new":true}),
+        "mismatch",
+    )
+    .await;
+    let index = write(
+        app.clone(),
+        "/cas",
+        json!({"key":"flag",
+        "expected":{"enabled":true,"nested":[false,null]},"new":false}),
+    )
+    .await;
+    cluster.caught_up(index).await;
+    assert_eq!(
+        request(app, "GET", "/query?key=flag", None).await,
+        (StatusCode::OK, json!({"key":"flag","value":false}))
+    );
+    history.push(json!({"op":"cas","key":"flag",
+        "expected":{"enabled":1,"nested":[false,null]},"new":true}));
+    history.push(json!({"op":"cas","key":"flag",
+        "expected":{"enabled":true,"nested":[false,null]},"new":false}));
+    for i in 0..3 {
+        assert_eq!(
+            request(cluster.api(i), "GET", "/log", None).await,
+            (StatusCode::OK, json!(history))
+        );
+    }
     cluster.shutdown().await;
 }

@@ -91,6 +91,7 @@ mod tests {
         AppendEntriesRequest {
             term: 10,
             leader_id: 2,
+            leader_http_port: 8082,
             prev_log_index: prev,
             prev_log_term: term,
             entries: terms.iter().map(|&term| entry(term).wire()).collect(),
@@ -247,6 +248,7 @@ mod tests {
         let request = AppendEntriesRequest {
             term: u64::MAX,
             leader_id: u64::MAX,
+            leader_http_port: u32::MAX,
             prev_log_index: u64::MAX - 2,
             prev_log_term: u64::MAX,
             entries: vec![entry],
@@ -313,6 +315,7 @@ mod tests {
             let req = AppendEntriesRequest {
                 term: 1,
                 leader_id: 2,
+                leader_http_port: 8082,
                 prev_log_index: 0,
                 prev_log_term: 0,
                 entries: vec![entry.wire()],

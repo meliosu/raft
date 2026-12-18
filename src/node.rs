@@ -31,7 +31,7 @@ use crate::{
         Entry, LARGE_RPC_TIMEOUT, MAX_BATCH_BYTES, MAX_PAGE_ENTRIES, MAX_RPC_BYTES, PreparedEntry,
         ReplicatedLog,
     },
-    state_machine::{CommandError, KeyValueStore, StateMachine},
+    state_machine::{CommandError, KeyValueStore, ProposalContext, StateMachine},
     storage::{HardState, Storage},
 };
 
@@ -42,6 +42,7 @@ const MAX_APPLY_BATCH: u64 = 64;
 pub enum ClientError {
     NotLeader {
         leader_id: Option<u64>,
+        leader_url: Option<String>,
     },
     Busy,
     InvalidCommand,
@@ -93,10 +94,10 @@ pub enum Inbound {
     ),
     Propose(Value, oneshot::Sender<Result<Proposal, ClientError>>),
     /// Wait for application without taking a full state snapshot on success.
-    ProposeWrite(Value, oneshot::Sender<Result<(), ClientError>>),
+    ProposeWrite(Value, oneshot::Sender<Result<u64, ClientError>>),
     ReadKey {
         key: String,
-        reply: oneshot::Sender<Option<Value>>,
+        reply: oneshot::Sender<Result<Option<Value>, ClientError>>,
     },
     ReadCommands(oneshot::Sender<Vec<Value>>),
     ReadLog {
@@ -142,7 +143,7 @@ struct Pending {
 
 enum ProposalReply {
     Snapshot(oneshot::Sender<Result<Proposal, ClientError>>),
-    Acknowledgment(oneshot::Sender<Result<(), ClientError>>),
+    Acknowledgment(oneshot::Sender<Result<u64, ClientError>>),
 }
 
 impl ProposalReply {
@@ -184,6 +185,8 @@ pub struct Node {
     // The local log can extend past the last entry released for replication.
     replication_index: u64,
     leader_term: Option<u64>,
+    leader_since: Option<Instant>,
+    leader_http_port: Option<u16>,
     progress: HashMap<u64, Progress>,
     pending: BTreeMap<u64, Pending>,
 }
@@ -283,6 +286,8 @@ impl Node {
                 next_heartbeat: Instant::now(),
                 replication_index: 0,
                 leader_term: None,
+                leader_since: None,
+                leader_http_port: None,
                 progress: HashMap::new(),
                 pending: BTreeMap::new(),
             },
@@ -323,6 +328,9 @@ impl Node {
             tokio::task::spawn_blocking(move || storage.save(&hard))
                 .await?
                 .context("persisting term/vote; node must stop on storage failure")?;
+        }
+        if next.leader_id != self.election.leader_id {
+            self.leader_http_port = None;
         }
         self.election = next;
         if stepped_down {
@@ -374,11 +382,13 @@ impl Node {
         mut client: PeerClient,
         term: u64,
         leader_id: u64,
+        leader_http_port: u32,
         limit: Duration,
     ) -> Result<AppendEntriesResponse, RpcStatus> {
         let mut request = Request::new(AppendEntriesRequest {
             term,
             leader_id,
+            leader_http_port,
             ..Default::default()
         });
         request.set_timeout(limit);
@@ -392,6 +402,7 @@ impl Node {
         client: PeerClient,
         term: u64,
         leader_id: u64,
+        leader_http_port: u32,
         limit: Duration,
         period: Duration,
     ) -> AppendEntriesResponse {
@@ -399,7 +410,8 @@ impl Node {
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             ticks.tick().await;
-            if let Ok(response) = Self::heartbeat(client.clone(), term, leader_id, limit).await
+            if let Ok(response) =
+                Self::heartbeat(client.clone(), term, leader_id, leader_http_port, limit).await
                 && response.term > term
             {
                 return response;
@@ -426,6 +438,7 @@ impl Node {
                 client.clone(),
                 term,
                 leader_id,
+                self.config.http_bind.port().into(),
                 limit,
                 period,
             ));
@@ -451,6 +464,7 @@ impl Node {
         let rpc_timeout = self.config.rpc_timeout();
         let period = Duration::from_millis(self.config.heartbeat_interval_ms);
         let leader_id = self.election.id;
+        let leader_http_port = self.config.http_bind.port().into();
         self.calls.spawn(async move {
             let (sent_term, prev_index, last_index, leader_commit, large) = match &outbound {
                 Outbound::Vote(r) => (r.term, 0, 0, 0, false),
@@ -505,6 +519,7 @@ impl Node {
                     heartbeat_client,
                     sent_term,
                     leader_id,
+                    leader_http_port,
                     rpc_timeout,
                     period,
                 );
@@ -605,6 +620,9 @@ impl Node {
                     }));
                     return Ok(());
                 }
+                self.leader_http_port = u16::try_from(request.leader_http_port)
+                    .ok()
+                    .filter(|port| *port != 0);
                 let plan = self.log.plan_prepared_append(&request, entries)?;
                 trace!(
                     "node={} AppendEntries leader={} term={} prev={} entries={} success={}",
@@ -636,7 +654,12 @@ impl Node {
             }
             Inbound::ReadKey { key, reply } => {
                 if !reply.is_closed() {
-                    let _ = reply.send(self.state_machine.get(&key).cloned());
+                    let result = if self.election.role == Role::Leader {
+                        Ok(self.state_machine.get(&key).cloned())
+                    } else {
+                        Err(self.not_leader())
+                    };
+                    let _ = reply.send(result);
                 }
             }
             Inbound::ReadCommands(reply) => {
@@ -679,57 +702,78 @@ impl Node {
         Ok(())
     }
 
-    async fn propose(&mut self, command: Value, reply: ProposalReply) -> Result<()> {
+    fn not_leader(&self) -> ClientError {
+        let leader_id = self.election.leader_id;
+        let leader_url = leader_id.and_then(|id| {
+            let port = self.leader_http_port?;
+            let peer = self.config.nodes.iter().find(|peer| peer.id == id)?;
+            let uri = peer.address.parse::<axum::http::Uri>().ok()?;
+            Some(format!("http://{}:{port}", uri.host()?))
+        });
+        ClientError::NotLeader {
+            leader_id,
+            leader_url,
+        }
+    }
+
+    async fn propose(&mut self, mut command: Value, reply: ProposalReply) -> Result<()> {
         if reply.is_closed() {
             return Ok(());
         }
         if self.election.role != Role::Leader {
-            reply.fail(ClientError::NotLeader {
-                leader_id: self.election.leader_id,
-            });
-        } else if self.pending.len() >= MAX_PENDING {
-            reply.fail(ClientError::Busy);
-        } else {
-            let term = self.election.hard.current_term;
-            let job = tokio::task::spawn_blocking(move || {
-                PreparedEntry::new(Entry {
-                    term,
-                    command: Some(command),
-                })
-            });
-            let entry = match self.finish_with_heartbeats(job).await? {
-                Ok(entry) => entry,
-                Err(_) => {
-                    reply.fail(ClientError::InvalidCommand);
-                    return Ok(());
-                }
-            };
-            if self.election.role != Role::Leader {
-                reply.fail(ClientError::NotLeader {
-                    leader_id: self.election.leader_id,
-                });
-                return Ok(());
-            }
-            if reply.is_closed() {
-                return Ok(());
-            }
-            let proposed: &Entry = entry.borrow();
-            if let Err(error) = self
-                .state_machine
-                .validate(proposed.command.as_ref().unwrap())
-            {
-                reply.fail(ClientError::Rejected(error));
-                return Ok(());
-            }
-            let index = self
-                .log
-                .last_index()
-                .checked_add(1)
-                .filter(|i| *i < u64::MAX)
-                .context("log index exhausted")?;
-            self.replace_prepared_suffix(index, vec![entry]).await?;
-            self.pending.insert(index, Pending { term, reply });
+            reply.fail(self.not_leader());
+            return Ok(());
         }
+        if self.pending.len() >= MAX_PENDING {
+            reply.fail(ClientError::Busy);
+            return Ok(());
+        }
+        let index = self
+            .log
+            .last_index()
+            .checked_add(1)
+            .filter(|i| *i < u64::MAX)
+            .context("log index exhausted")?;
+        let term = self.election.hard.current_term;
+        let context = ProposalContext {
+            term,
+            index,
+            leader_elapsed: self.leader_since.map(|start| start.elapsed()),
+        };
+        if let Err(error) = self.state_machine.prepare(&mut command, context) {
+            reply.fail(ClientError::Rejected(error));
+            return Ok(());
+        }
+        let job = tokio::task::spawn_blocking(move || {
+            PreparedEntry::new(Entry {
+                term,
+                command: Some(command),
+            })
+        });
+        let entry = match self.finish_with_heartbeats(job).await? {
+            Ok(entry) => entry,
+            Err(_) => {
+                reply.fail(ClientError::InvalidCommand);
+                return Ok(());
+            }
+        };
+        if self.election.role != Role::Leader {
+            reply.fail(self.not_leader());
+            return Ok(());
+        }
+        if reply.is_closed() {
+            return Ok(());
+        }
+        let proposed: &Entry = entry.borrow();
+        if let Err(error) = self
+            .state_machine
+            .validate(proposed.command.as_ref().unwrap())
+        {
+            reply.fail(ClientError::Rejected(error));
+            return Ok(());
+        }
+        self.replace_prepared_suffix(index, vec![entry]).await?;
+        self.pending.insert(index, Pending { term, reply });
         Ok(())
     }
 
@@ -828,6 +872,7 @@ impl Node {
             heartbeat
         } else {
             self.leader_term = None;
+            self.leader_since = None;
             self.progress.clear();
             false
         };
@@ -846,6 +891,7 @@ impl Node {
             return Ok(());
         }
         self.leader_term = Some(term);
+        self.leader_since = None;
         self.progress = self
             .clients
             .keys()
@@ -914,6 +960,9 @@ impl Node {
                 })?;
                 self.state_machine.apply(command)
             } else {
+                if self.leader_term == Some(entry.term) {
+                    self.leader_since = Some(Instant::now());
+                }
                 Ok(())
             };
             self.last_applied = index;
@@ -929,7 +978,7 @@ impl Node {
                 // Capture requested snapshots before applying later entries in this batch.
                 match (pending.reply, result) {
                     (ProposalReply::Acknowledgment(reply), Ok(())) => {
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(Ok(index));
                     }
                     (ProposalReply::Snapshot(reply), Ok(())) => {
                         let _ = reply.send(Ok(Proposal {
@@ -937,6 +986,9 @@ impl Node {
                             term: entry.term,
                             state: self.state_machine.state(),
                         }));
+                    }
+                    (ProposalReply::Acknowledgment(reply), Err(error)) => {
+                        let _ = reply.send(Err(ClientError::Rejected(error)));
                     }
                     (reply, Err(error)) => reply.fail(ClientError::Application {
                         index,
@@ -1022,6 +1074,7 @@ impl Node {
             let request = AppendEntriesRequest {
                 term: self.election.hard.current_term,
                 leader_id: self.election.id,
+                leader_http_port: self.config.http_bind.port().into(),
                 prev_log_index,
                 prev_log_term: self.log.term(prev_log_index).unwrap(),
                 entries,
@@ -1264,6 +1317,7 @@ mod tests {
         let request = AppendEntriesRequest {
             term: 1,
             leader_id: 2,
+            leader_http_port: 8082,
             prev_log_index: 1,
             prev_log_term: 1,
             entries: vec![],
@@ -1288,6 +1342,36 @@ mod tests {
         assert!(!response.success);
         assert_eq!(response.term, 2);
         assert_eq!(node.election.deadline, deadline);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lease_requests_wait_for_current_term_noop_application() {
+        let dir = tempdir().unwrap();
+        let (mut node, _, _) = Node::new_in_memory(config(3, dir.path().into()))
+            .await
+            .unwrap();
+        become_leader(&mut node).await;
+        assert_eq!(node.last_applied, 0);
+        for command in [
+            json!({"op":"lock","key":"k","owner_id":"a","ttl":1}),
+            json!({"op":"release","key":"k","owner_id":"a"}),
+        ] {
+            let (tx, rx) = oneshot::channel();
+            node.handle_inbound(Inbound::ProposeWrite(command, tx))
+                .await
+                .unwrap();
+            let Err(ClientError::Rejected(error)) = rx.await.unwrap() else {
+                panic!("lease should be rejected until the no-op applies")
+            };
+            assert_eq!(error.code, "leader_not_ready");
+            assert_eq!(node.log.last_index(), 1);
+        }
+        tokio::time::advance(Duration::from_secs(10)).await;
+        node.handle_completion(completion(2, 1, 1, 1, true))
+            .await
+            .unwrap();
+        node.maintain().await.unwrap();
+        assert_eq!(node.leader_since, Some(Instant::now()));
     }
 
     #[tokio::test]
@@ -1360,6 +1444,7 @@ mod tests {
             AppendEntriesRequest {
                 term: 3,
                 leader_id: 2,
+                leader_http_port: 8082,
                 prev_log_index: 0,
                 prev_log_term: 0,
                 entries: vec![
@@ -1471,6 +1556,7 @@ mod tests {
             AppendEntriesRequest {
                 term: 3,
                 leader_id: 2,
+                leader_http_port: 8082,
                 prev_log_index: 0,
                 prev_log_term: 0,
                 entries: vec![
@@ -1700,6 +1786,7 @@ mod tests {
         let mut request = AppendEntriesRequest {
             term: 1,
             leader_id: 2,
+            leader_http_port: 8082,
             prev_log_index: 0,
             prev_log_term: 0,
             entries: vec![
@@ -1728,6 +1815,7 @@ mod tests {
         let replacement = AppendEntriesRequest {
             term: 2,
             leader_id: 3,
+            leader_http_port: 8083,
             prev_log_index: 1,
             prev_log_term: 1,
             entries: vec![
@@ -1758,6 +1846,7 @@ mod tests {
             AppendEntriesRequest {
                 term: 1,
                 leader_id: 2,
+                leader_http_port: 8082,
                 prev_log_index: 0,
                 prev_log_term: 0,
                 entries: ["inc", "inc", "reset"]
@@ -1788,6 +1877,7 @@ mod tests {
             AppendEntriesRequest {
                 term: 2,
                 leader_id: 2,
+                leader_http_port: 8082,
                 prev_log_index: 1,
                 prev_log_term: 1,
                 entries: vec![],
@@ -1801,6 +1891,7 @@ mod tests {
             AppendEntriesRequest {
                 term: 2,
                 leader_id: 2,
+                leader_http_port: 8082,
                 prev_log_index: 2,
                 prev_log_term: 1,
                 entries: vec![
@@ -1931,6 +2022,7 @@ mod tests {
             AppendEntriesRequest {
                 term: 1,
                 leader_id: 2,
+                leader_http_port: 8082,
                 prev_log_index: 0,
                 prev_log_term: 0,
                 entries: vec![

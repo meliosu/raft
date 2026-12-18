@@ -4,12 +4,12 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, FromRequest, Query, Request, State,
+        DefaultBodyLimit, FromRequest, OriginalUri, Query, Request, State,
         rejection::{JsonRejection, MissingJsonContentType, QueryRejection},
     },
-    http::{StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::get,
+    http::{StatusCode, Uri, header},
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
 };
 use log::trace;
 use serde::{Deserialize, Serialize};
@@ -36,23 +36,35 @@ struct ApiState {
 }
 
 pub fn router(status: watch::Receiver<Status>, sender: mpsc::Sender<Inbound>) -> Router {
-    Router::new()
-        .route("/query", get(get_query).post(post_query))
-        .route("/log", get(get_log))
-        .layer(DefaultBodyLimit::max(MAX_COMMAND_BYTES))
-        .with_state(ApiState { status, sender })
+    routes(MAX_COMMAND_BYTES).with_state(ApiState { status, sender })
 }
 
-struct ApiError(StatusCode, Value);
+fn routes(body_limit: usize) -> Router<ApiState> {
+    Router::new()
+        .route("/query", get(get_query).post(write))
+        .route("/cas", post(write))
+        .route("/lock", post(write))
+        .route("/release", post(write))
+        .route("/log", get(get_log))
+        .layer(DefaultBodyLimit::max(body_limit))
+}
+
+enum ApiError {
+    Json(StatusCode, Value),
+    Redirect(String),
+}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(self.1)).into_response()
+        match self {
+            Self::Json(status, body) => (status, Json(body)).into_response(),
+            Self::Redirect(location) => Redirect::temporary(&location).into_response(),
+        }
     }
 }
 
 fn validation_error(location: &[&str], code: &str, message: &str) -> ApiError {
-    ApiError(
+    ApiError::Json(
         StatusCode::UNPROCESSABLE_ENTITY,
         json!({ "detail": [{ "loc": location, "type": code, "msg": message }] }),
     )
@@ -60,7 +72,7 @@ fn validation_error(location: &[&str], code: &str, message: &str) -> ApiError {
 
 fn json_error(error: JsonRejection) -> ApiError {
     if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        return ApiError(
+        return ApiError::Json(
             StatusCode::PAYLOAD_TOO_LARGE,
             json!({ "error": "payload_too_large" }),
         );
@@ -75,6 +87,7 @@ struct KeyQuery {
 
 async fn get_query(
     State(state): State<ApiState>,
+    OriginalUri(uri): OriginalUri,
     query: Result<Query<KeyQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let location = ["query", "key"];
@@ -101,47 +114,69 @@ async fn get_query(
             })
             .await
             .map_err(|_| ClientError::Unavailable)?;
-        receiver.await.map_err(|_| ClientError::Unavailable)
+        receiver.await.map_err(|_| ClientError::Unavailable)?
     })
     .await
-    .map_err(|_| ClientError::Busy)??;
-    #[derive(Serialize)]
-    struct KeyValue {
-        key: String,
-        value: Option<Value>,
-    }
+    .unwrap_or(Err(ClientError::Unavailable))
+    .map_err(|error| client_error(error, &uri))?
+    .ok_or_else(|| error_body(StatusCode::NOT_FOUND, "not_found"))?;
+    tokio::task::spawn_blocking(move || {
+        Json(KeyValue {
+            key: &key,
+            value: &value,
+        })
+        .into_response()
+    })
+    .await
+    .map_err(|_| error_body(StatusCode::SERVICE_UNAVAILABLE, "leader_unknown"))
+}
 
-    tokio::task::spawn_blocking(move || Json(KeyValue { key, value }).into_response())
-        .await
-        .map_err(|_| ClientError::Unavailable.into())
+#[derive(Serialize)]
+struct KeyValue<'a> {
+    key: &'a str,
+    value: &'a Value,
 }
 
 async fn get_log(State(state): State<ApiState>) -> Result<Response, ApiError> {
     trace!("node={} GET /log", state.status.borrow().node_id);
+    let unavailable = || error_body(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
     let commands = timeout(CLIENT_TIMEOUT, async {
         let (reply, receiver) = oneshot::channel();
         state
             .sender
             .send(Inbound::ReadCommands(reply))
             .await
-            .map_err(|_| ClientError::Unavailable)?;
-        receiver.await.map_err(|_| ClientError::Unavailable)
+            .map_err(|_| unavailable())?;
+        receiver.await.map_err(|_| unavailable())
     })
     .await
-    .map_err(|_| ClientError::Busy)??;
+    .map_err(|_| unavailable())??;
     tokio::task::spawn_blocking(move || {
-        // The local suffix can contain commands from a different state machine.
+        // Reuse the request schema to omit internal lease timestamps and
+        // versions. Legacy unconditional writes have no operation tag.
         let entries: Vec<_> = commands
-            .iter()
-            .filter_map(|command| KeyValueCommand::parse(command).ok())
+            .into_iter()
+            .filter_map(|mut command| {
+                let op = command
+                    .as_object_mut()?
+                    .remove("op")
+                    .unwrap_or_else(|| json!("query"));
+                let mut entry = KeyValueCommand::normalize(op.as_str()?, command).ok()?;
+                entry["op"] = op;
+                Some(entry)
+            })
             .collect();
-        Json(entries).into_response()
+        ([(header::CACHE_CONTROL, "no-store")], Json(entries)).into_response()
     })
     .await
-    .map_err(|_| ClientError::Unavailable.into())
+    .map_err(|_| unavailable())
 }
 
-async fn post_query(State(state): State<ApiState>, request: Request) -> Result<Response, ApiError> {
+async fn write(
+    State(state): State<ApiState>,
+    OriginalUri(uri): OriginalUri,
+    request: Request,
+) -> Result<Json<Value>, ApiError> {
     let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -156,84 +191,69 @@ async fn post_query(State(state): State<ApiState>, request: Request) -> Result<R
     let bytes = Bytes::from_request(request, &state)
         .await
         .map_err(|error| json_error(error.into()))?;
-    let (size, command, echo) = tokio::task::spawn_blocking(move || {
-        // Parsing and sizing GiB-scale JSON must not occupy a network worker.
-        let Json(mut body) = Json::<Value>::from_bytes(&bytes).map_err(json_error)?;
+    let op = uri.path().trim_start_matches('/').to_owned();
+    let (size, command) = tokio::task::spawn_blocking(move || {
+        let Json(body) = Json::<Value>::from_bytes(&bytes).map_err(json_error)?;
         drop(bytes);
-        KeyValueCommand::parse(&body).map_err(|error| {
+        let command = KeyValueCommand::normalize(&op, body).map_err(|error| {
             let mut location = vec!["body"];
             location.extend(error.field);
             validation_error(&location, error.code, error.message)
         })?;
-        body.as_object_mut()
-            .unwrap()
-            .retain(|field, _| field == "key" || field == "value");
-        let size = command_size(&body)
+        let size = command_size(&command)
             .map_err(|error| validation_error(&["body"], "value_error", &error.to_string()))?;
-        Ok::<_, ApiError>((size, body.clone(), body))
+        Ok::<_, ApiError>((size, command))
     })
     .await
-    .map_err(|_| ClientError::Unavailable)??;
+    .map_err(|_| client_error(ClientError::Unavailable, &uri))??;
     let limit = if size > MAX_BATCH_BYTES {
         LARGE_WRITE_TIMEOUT
     } else {
         CLIENT_TIMEOUT
     };
-    timeout(limit, async {
+    let index = timeout(limit, async {
         let (reply, receiver) = oneshot::channel();
         state
             .sender
             .send(Inbound::ProposeWrite(command, reply))
             .await
             .map_err(|_| ClientError::Unavailable)?;
-        receiver.await.map_err(|_| ClientError::OutcomeUnknown)?
+        receiver.await.map_err(|_| ClientError::Busy)?
     })
     .await
-    .map_err(|_| ClientError::OutcomeUnknown)??;
-    tokio::task::spawn_blocking(move || Json(echo).into_response())
-        .await
-        .map_err(|_| ClientError::Unavailable.into())
+    .unwrap_or(Err(ClientError::Busy))
+    .map_err(|error| client_error(error, &uri))?;
+    Ok(Json(json!({ "leader_log_index": index })))
 }
 
-impl IntoResponse for ClientError {
-    fn into_response(self) -> Response {
-        ApiError::from(self).into_response()
-    }
+fn error_body(status: StatusCode, code: &str) -> ApiError {
+    ApiError::Json(status, json!({ "error": code }))
 }
 
-impl From<ClientError> for ApiError {
-    fn from(error: ClientError) -> Self {
-        match error {
-            ClientError::NotLeader { leader_id } => Self(
-                StatusCode::CONFLICT,
-                json!({ "error": "not_leader", "leader_id": leader_id }),
-            ),
-            ClientError::Busy => Self(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "busy" })),
-            ClientError::InvalidCommand => {
-                validation_error(&["body"], "value_error", "Invalid command")
-            }
-            ClientError::Rejected(error) => validation_error(&["body"], error.code, &error.message),
-            ClientError::Application {
-                index,
-                term,
-                error,
-                state,
-            } => Self(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({
-                    "detail": [{ "loc": ["body"], "type": error.code, "msg": error.message }],
-                    "error": error.code, "message": error.message, "index": index,
-                    "term": term, "committed": true, "state": state,
-                }),
-            ),
-            ClientError::OutcomeUnknown => Self(
-                StatusCode::GATEWAY_TIMEOUT,
-                json!({ "error": "outcome_unknown", "message": "The entry may still commit; retrying can duplicate the command." }),
-            ),
-            ClientError::Unavailable => Self(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({ "error": "unavailable" }),
-            ),
+fn client_error(error: ClientError, uri: &Uri) -> ApiError {
+    match error {
+        ClientError::NotLeader {
+            leader_url: Some(url),
+            ..
+        } => ApiError::Redirect(format!("{url}{}", uri.path_and_query().unwrap())),
+        ClientError::NotLeader { .. } | ClientError::Unavailable => {
+            error_body(StatusCode::SERVICE_UNAVAILABLE, "leader_unknown")
+        }
+        ClientError::Busy => error_body(StatusCode::SERVICE_UNAVAILABLE, "apply_timeout"),
+        ClientError::OutcomeUnknown => error_body(StatusCode::CONFLICT, "entry_lost"),
+        ClientError::InvalidCommand => {
+            validation_error(&["body"], "value_error", "Invalid command")
+        }
+        ClientError::Rejected(error) | ClientError::Application { error, .. } => {
+            let status = match error.code {
+                "not_found" => StatusCode::NOT_FOUND,
+                "leader_not_ready" => StatusCode::SERVICE_UNAVAILABLE,
+                "mismatch" | "lease_held" | "owner_retired" | "lease_changed" => {
+                    StatusCode::PRECONDITION_FAILED
+                }
+                _ => return validation_error(&["body"], error.code, &error.message),
+            };
+            error_body(status, error.code)
         }
     }
 }
@@ -249,6 +269,10 @@ mod tests {
     use tower::ServiceExt;
 
     fn app() -> (Router, mpsc::Receiver<Inbound>) {
+        test_app(MAX_COMMAND_BYTES)
+    }
+
+    fn test_app(body_limit: usize) -> (Router, mpsc::Receiver<Inbound>) {
         let (_, status) = watch::channel(Status {
             node_id: 1,
             role: Role::Follower,
@@ -259,7 +283,10 @@ mod tests {
             last_applied: 4,
         });
         let (sender, receiver) = mpsc::channel(8);
-        (router(status, sender), receiver)
+        (
+            routes(body_limit).with_state(ApiState { status, sender }),
+            receiver,
+        )
     }
 
     async fn body(response: Response) -> Value {
@@ -272,7 +299,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn query_requires_a_nonempty_key_and_returns_null_when_missing() {
+    async fn query_requires_a_nonempty_key_and_distinguishes_absence() {
         let (app, mut receiver) = app();
         for uri in ["/query", "/query?key="] {
             let response = app
@@ -298,33 +325,34 @@ mod tests {
             panic!("expected key lookup")
         };
         assert_eq!(key, "a+b c");
-        reply.send(None).unwrap();
+        reply.send(Ok(None)).unwrap();
         let response = call.await.unwrap().unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(body(response).await, json!({"key":"a+b c","value":null}));
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body(response).await, json!({"error":"not_found"}));
     }
 
     #[tokio::test]
-    async fn log_returns_only_key_value_pairs_in_the_order_supplied_by_the_node() {
+    async fn log_matches_openapi_example_and_excludes_internal_metadata() {
         let (app, mut receiver) = app();
         let call =
             tokio::spawn(app.oneshot(Request::builder().uri("/log").body(Body::empty()).unwrap()));
         let Inbound::ReadCommands(reply) = receiver.recv().await.unwrap() else {
-            panic!("expected log query")
+            panic!("expected local log request")
         };
-        reply
-            .send(vec![
-                json!({"key":"z","value":null,"extra":1}),
-                json!({"op":"inc"}),
-                json!({"key":"a","value":[true]}),
-            ])
-            .unwrap();
+        reply.send(vec![
+            json!({"key":"k","value":false}),
+            json!({"op":"cas","key":"k","expected":false,"new":null}),
+            json!({"op":"lock","key":"k","owner_id":"example-token","ttl":2.5,"stamp":{"term":1,"version":3,"elapsed_ns":4}}),
+            json!({"op":"release","key":"k","owner_id":"example-token","stamp":{"term":1,"version":3,"elapsed_ns":5}}),
+        ]).unwrap();
         let response = call.await.unwrap().unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            body(response).await,
-            json!([{"key":"z","value":null},{"key":"a","value":[true]}])
-        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let spec: Value =
+            serde_json::from_str(include_str!("../openapi/client_openapi.json")).unwrap();
+        let media =
+            &spec["paths"]["/log"]["get"]["responses"]["200"]["content"]["application/json"];
+        assert_eq!(body(response).await, media["example"]);
     }
 
     #[tokio::test]
@@ -345,13 +373,14 @@ mod tests {
         };
         assert_eq!(command, json!({"key":"test","value":null}));
         reply
-            .send(Err(ClientError::NotLeader { leader_id: Some(2) }))
+            .send(Err(ClientError::NotLeader {
+                leader_id: Some(2),
+                leader_url: Some("http://server:8082".into()),
+            }))
             .unwrap();
         let response = call.await.unwrap().unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let value = body(response).await;
-        assert_eq!(value["error"], "not_leader");
-        assert_eq!(value["leader_id"], 2);
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(response.headers()["location"], "http://server:8082/query");
     }
 
     #[tokio::test(start_paused = true)]
@@ -371,32 +400,27 @@ mod tests {
             panic!("expected proposal")
         };
         let response = call.await.unwrap().unwrap();
-        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-        assert_eq!(body(response).await["error"], "outcome_unknown");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body(response).await["error"], "apply_timeout");
         assert!(reply.is_closed());
     }
 
     #[tokio::test]
     async fn rejects_oversized_proposals_and_reports_stopped_actor() {
-        let (app, _receiver) = app();
+        let (app, _receiver) = test_app(1024);
         let response = app
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/query")
                     .header("content-type", "application/json")
-                    .body(Body::from_stream(tokio_stream::iter(
-                        std::iter::repeat_n(
-                            Bytes::from(vec![b'x'; 64 * 1024]),
-                            MAX_COMMAND_BYTES / (64 * 1024) + 1,
-                        )
-                        .map(Ok::<_, std::convert::Infallible>),
-                    )))
+                    .body(Body::from("x".repeat(1025)))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(body(response).await, json!({"error":"payload_too_large"}));
         let (app, receiver) = self::app();
         drop(receiver);
         let response = app
@@ -412,7 +436,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn successful_proposal_echoes_the_pair_and_accepts_empty_keys_and_extra_fields() {
+    async fn successful_proposal_returns_applied_index_and_accepts_empty_keys_and_extra_fields() {
         let (app, mut receiver) = app();
         let call = tokio::spawn(
             app.oneshot(
@@ -421,7 +445,7 @@ mod tests {
                     .uri("/query")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"key":"","value":{"nested":true},"extra":1}"#,
+                        r#"{"key":"","value":{"nested":true},"extra":1,"op":"release"}"#,
                     ))
                     .unwrap(),
             ),
@@ -431,28 +455,84 @@ mod tests {
         };
         let expected = json!({"key":"","value":{"nested":true}});
         assert_eq!(command, expected);
-        reply.send(Ok(())).unwrap();
+        reply.send(Ok(11)).unwrap();
         let response = call.await.unwrap().unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(body(response).await, expected);
+        assert_eq!(body(response).await, json!({"leader_log_index":11}));
     }
 
     #[tokio::test]
     async fn invalid_post_requests_return_structured_validation_errors() {
         let (app, mut receiver) = app();
-        for (input, location) in [
-            ("{", json!(["body"])),
-            ("[]", json!(["body"])),
-            (r#"{"value":1}"#, json!(["body", "key"])),
-            (r#"{"key":42,"value":null}"#, json!(["body", "key"])),
-            (r#"{"key":"test"}"#, json!(["body", "value"])),
+        for (path, input, location) in [
+            ("/query", "{", json!(["body"])),
+            ("/query", "[]", json!(["body"])),
+            ("/query", r#"{"value":1}"#, json!(["body", "key"])),
+            (
+                "/query",
+                r#"{"key":42,"value":null}"#,
+                json!(["body", "key"]),
+            ),
+            ("/query", r#"{"key":"test"}"#, json!(["body", "value"])),
+            (
+                "/cas",
+                r#"{"key":"k","expected":null}"#,
+                json!(["body", "new"]),
+            ),
+            (
+                "/cas",
+                r#"{"key":"k","new":null}"#,
+                json!(["body", "expected"]),
+            ),
+            ("/cas", r#"{"expected":1,"new":2}"#, json!(["body", "key"])),
+            (
+                "/lock",
+                r#"{"key":"","owner_id":"a","ttl":1}"#,
+                json!(["body", "key"]),
+            ),
+            (
+                "/lock",
+                r#"{"key":"k","owner_id":"a"}"#,
+                json!(["body", "ttl"]),
+            ),
+            (
+                "/lock",
+                r#"{"key":"k","owner_id":"a","ttl":0}"#,
+                json!(["body", "ttl"]),
+            ),
+            (
+                "/lock",
+                r#"{"key":"k","owner_id":"a","ttl":-1}"#,
+                json!(["body", "ttl"]),
+            ),
+            (
+                "/lock",
+                r#"{"key":"k","owner_id":"a","ttl":86400.1}"#,
+                json!(["body", "ttl"]),
+            ),
+            (
+                "/lock",
+                r#"{"key":"k","owner_id":"a","ttl":true}"#,
+                json!(["body", "ttl"]),
+            ),
+            (
+                "/lock",
+                r#"{"key":"k","owner_id":"a","ttl":"1"}"#,
+                json!(["body", "ttl"]),
+            ),
+            (
+                "/release",
+                r#"{"key":"k","owner_id":""}"#,
+                json!(["body", "owner_id"]),
+            ),
+            ("/release", r#"{"key":"k"}"#, json!(["body", "owner_id"])),
         ] {
             let response = app
                 .clone()
                 .oneshot(
                     Request::builder()
                         .method("POST")
-                        .uri("/query")
+                        .uri(path)
                         .header("content-type", "application/json")
                         .body(Body::from(input))
                         .unwrap(),
@@ -466,22 +546,5 @@ mod tests {
             assert!(error["msg"].is_string());
         }
         assert!(receiver.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn application_rejection_reports_committed_index_and_unchanged_state() {
-        let response = ClientError::Application {
-            index: 6,
-            term: 3,
-            error: crate::state_machine::CommandError::new("counter_overflow", "out of range"),
-            state: json!({"value": i64::MAX}),
-        }
-        .into_response();
-        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        let value = body(response).await;
-        assert_eq!(value["error"], "counter_overflow");
-        assert_eq!(value["committed"], true);
-        assert_eq!(value["index"], 6);
-        assert_eq!(value["state"], json!({"value":i64::MAX}));
     }
 }

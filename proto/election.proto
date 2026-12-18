@@ -32,6 +32,8 @@ message AppendEntriesRequest {
   uint64 prev_log_term = 4;
   repeated LogEntry entries = 5;
   uint64 leader_commit = 6;
+  // Followers combine this port with the configured peer host for HTTP redirects.
+  uint32 leader_http_port = 7;
 }
 
 message AppendEntriesResponse {
