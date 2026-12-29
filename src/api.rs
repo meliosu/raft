@@ -1,17 +1,18 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, FromRequest, OriginalUri, Query, Request, State,
+        DefaultBodyLimit, FromRequest, MatchedPath, OriginalUri, Query, Request, State,
         rejection::{JsonRejection, MissingJsonContentType, QueryRejection},
     },
-    http::{StatusCode, Uri, header},
+    http::{Method, StatusCode, Uri, header},
+    middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use log::trace;
+use log::{Level, debug, log, trace};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
@@ -36,7 +37,35 @@ struct ApiState {
 }
 
 pub fn router(status: watch::Receiver<Status>, sender: mpsc::Sender<Inbound>) -> Router {
-    routes(MAX_COMMAND_BYTES).with_state(ApiState { status, sender })
+    let node_id = status.borrow().node_id;
+    routes(MAX_COMMAND_BYTES)
+        .route_layer(middleware::from_fn_with_state(node_id, log_request))
+        .with_state(ApiState { status, sender })
+}
+
+async fn log_request(
+    State(node_id): State<u64>,
+    method: Method,
+    path: MatchedPath,
+    request: Request,
+    next: Next,
+) -> Response {
+    let start = Instant::now();
+    let response = next.run(request).await;
+    // Log the route only: query strings and bodies can contain keys and lease tokens.
+    let level = if method == Method::POST {
+        Level::Info
+    } else {
+        Level::Debug
+    };
+    log!(
+        level,
+        "node={node_id} {method} {} status={} elapsed_us={}",
+        path.as_str(),
+        response.status().as_u16(),
+        start.elapsed().as_micros()
+    );
+    response
 }
 
 fn routes(body_limit: usize) -> Router<ApiState> {
@@ -202,6 +231,11 @@ async fn write(
     })
     .await
     .map_err(|_| client_error(ClientError::Unavailable, &uri))??;
+    trace!(
+        "node={} POST {} command_bytes={size}",
+        state.status.borrow().node_id,
+        uri.path()
+    );
     let limit = if size > MAX_BATCH_BYTES {
         LARGE_WRITE_TIMEOUT
     } else {
@@ -219,6 +253,11 @@ async fn write(
     .await
     .unwrap_or(Err(ClientError::Busy))
     .map_err(|error| client_error(error, &uri))?;
+    debug!(
+        "node={} POST {} applied index={index}",
+        state.status.borrow().node_id,
+        uri.path()
+    );
     Ok(Json(json!({ "leader_log_index": index })))
 }
 

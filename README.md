@@ -334,11 +334,28 @@ client and peer APIs on one automatically assigned loopback port per replica.
 Health checks report whether the REST server responds,
 including on a follower or a node without a quorum.
 
-Logging uses `RUST_LOG`, for example `RUST_LOG=raft=debug` or
-`RUST_LOG=raft=trace`. `info` reports lifecycle and role/term/leader transitions,
-`warn` reports invalid requests and new peer outages, `debug` reports votes and
-continued failures, `trace` reports heartbeats and local HTTP reads, and `error`
-reports fatal failures.
+## Diagnostic logging
+
+Logs go to stderr by default. Use `--log-file <name>` to create a file or
+append to it across restarts. Relative paths start at the working directory.
+The parent directory must exist. If the file cannot be opened, the node reports
+the error on stderr and exits. Choose a separate file for each node, distinct
+from the configuration and Raft state files.
+
+```bash
+RUST_LOG=raft=debug ./target/debug/raft --config config/node1.yaml --log-file node1.log
+```
+
+`RUST_LOG` controls verbosity for either destination:
+
+- `info` (default): lifecycle, elections, leader changes, and client POST
+  routes with HTTP status and elapsed time. Warnings include peer outages and
+  recovery of an incomplete journal frame. Fatal errors are logged at `error`.
+- `raft=debug`: also log reads, proposals, commit and application results,
+  vote RPCs, replication batches, conflicts, and retries.
+- `raft=trace`: also log routine heartbeats, command sizes, and journal syncs.
+
+Request logs omit query strings and bodies, including keys, values, and lease tokens.
 
 ## Tests
 

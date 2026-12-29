@@ -1,8 +1,11 @@
-use std::path::PathBuf;
+use std::{
+    fs::OpenOptions,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use log::{error, info};
+use log::{error, info, warn};
 use raft::{api, config::Config, node::Node, transport};
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -16,6 +19,9 @@ struct Args {
     node_id: Option<u64>,
     #[arg(long, env = "RAFT_DATA_DIR")]
     data_dir: Option<PathBuf>,
+    /// Append diagnostic logs to this file (default: stderr).
+    #[arg(long, value_name = "name")]
+    log_file: Option<PathBuf>,
     /// Keep Raft state only in memory; unsafe to restart an existing member.
     #[arg(long)]
     in_memory: bool,
@@ -24,12 +30,31 @@ struct Args {
     asynchronous_commit: bool,
 }
 
+fn init_logging(path: Option<&Path>) -> Result<()> {
+    let mut logger =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    if let Some(path) = path {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("opening log file {}", path.display()))?;
+        logger
+            .target(env_logger::Target::Pipe(Box::new(file)))
+            .write_style(env_logger::WriteStyle::Never);
+    }
+    logger.format_timestamp_millis().try_init()?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        .format_timestamp_millis()
-        .init();
-    match run().await {
+    let args = Args::parse();
+    if let Err(error) = init_logging(args.log_file.as_deref()) {
+        eprintln!("failed to initialize logging: {error:#}");
+        return std::process::ExitCode::FAILURE;
+    }
+    match run(args).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             error!("node stopped: {error:#}");
@@ -38,8 +63,7 @@ async fn main() -> std::process::ExitCode {
     }
 }
 
-async fn run() -> Result<()> {
-    let args = Args::parse();
+async fn run(args: Args) -> Result<()> {
     let mut config = Config::load(&args.config)?;
     if let Some(id) = args.node_id {
         config.node_id = Some(id);
@@ -67,10 +91,11 @@ async fn run() -> Result<()> {
         .merge(transport::router(sender, config.rpc_timeout()));
     tasks.spawn(transport::serve(listener, app, shutdown.clone()));
     info!(
-        "node={} listening http={} members={} data={}",
+        "node={} listening http={} members={} asynchronous_commit={} data={}",
         config.id(),
         config.http_bind,
         config.nodes.len(),
+        config.asynchronous_commit,
         if args.in_memory {
             "<in-memory>".to_owned()
         } else {
@@ -94,6 +119,11 @@ async fn run() -> Result<()> {
     first?;
     if let Ok(result) = drain {
         result?;
+    } else {
+        warn!(
+            "node={} shutdown timed out; aborted remaining tasks",
+            config.id()
+        );
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! Exercise the actual binary: configuration stays on disk, Raft state does not.
+//! Exercise the actual binary, including in-memory operation and diagnostic logs.
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -48,6 +48,7 @@ fn request(
 async fn in_memory_binary_reads_config_and_commits_without_a_state_directory() {
     let dir = tempdir().unwrap();
     let config = dir.path().join("config.yaml");
+    let log_file = dir.path().join("node.log");
     let state = dir.path().join("unused-state");
     let http = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = http.local_addr().unwrap();
@@ -69,7 +70,9 @@ async fn in_memory_binary_reads_config_and_commits_without_a_state_directory() {
             .arg("--in-memory")
             .arg("--config")
             .arg(&config)
-            .env("RUST_LOG", "error")
+            .arg("--log-file")
+            .arg(&log_file)
+            .env("RUST_LOG", "raft=trace")
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
@@ -139,9 +142,66 @@ async fn in_memory_binary_reads_config_and_commits_without_a_state_directory() {
         request(address, "GET", "/log", "").unwrap(),
         (200, json!([expected, large]))
     );
+    assert_eq!(
+        request(
+            address,
+            "POST",
+            "/lock",
+            r#"{"key":"example","owner_id":"private-token","ttl":1}"#
+        )
+        .unwrap(),
+        (200, json!({"leader_log_index":5}))
+    );
+    let logs = std::fs::read_to_string(&log_file).unwrap();
+    assert!(logs.contains("node=1 listening"));
+    assert!(logs.contains("POST /cas status=200"));
+    assert!(logs.contains("GET /query status=200"));
+    assert!(logs.contains("applied command term=1 index=3 result=ok"));
+    assert!(logs.contains("invalid AppendEntries leader=2"));
+    assert!(!logs.contains("private-token"));
+    assert!(!logs.contains("example"));
+    assert!(!logs.contains("xxxxxxxx"));
     drop(child);
     assert!(!state.exists());
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1); // config only
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2); // config and diagnostic log
+}
+
+#[test]
+fn log_file_appends_startup_errors_and_respects_rust_log() {
+    let dir = tempdir().unwrap();
+    let log_file = dir.path().join("node.log");
+    let run = |filter| {
+        let output = Command::new(env!("CARGO_BIN_EXE_raft"))
+            .current_dir(dir.path())
+            .args(["--config", "missing.yaml", "--log-file", "node.log"])
+            .env("RUST_LOG", filter)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stderr.is_empty());
+        std::fs::read_to_string(&log_file).unwrap()
+    };
+    let first = run("error");
+    assert!(first.contains("node stopped: reading"));
+    assert_eq!(run("off"), first);
+    let second = run("error");
+    assert!(second.starts_with(&first));
+    assert_eq!(second.matches("node stopped: reading").count(), 2);
+}
+
+#[test]
+fn unusable_log_file_fails_on_stderr_before_loading_config() {
+    let dir = tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_raft"))
+        .arg("--log-file")
+        .arg(dir.path())
+        .env("RUST_LOG", "off")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("opening log file"));
+    assert!(stderr.contains(&dir.path().display().to_string()));
 }
 
 #[test]

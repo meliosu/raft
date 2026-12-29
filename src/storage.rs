@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
+use log::{debug, trace, warn};
 use serde::{Deserialize, Serialize};
 
 use crate::replication::{
@@ -340,6 +341,10 @@ impl Storage {
         fs::rename(temporary, self.dir.join("hard-state.json"))?;
         // Persist the rename too; file sync alone does not survive all power failures.
         File::open(&self.dir)?.sync_all()?;
+        debug!(
+            "node={} persisted term={} vote={:?}",
+            self.node_id, state.current_term, state.voted_for
+        );
         Ok(())
     }
 
@@ -382,6 +387,12 @@ impl Storage {
         journal.write_all(&header)?;
         journal.write_all(&bytes)?;
         journal.sync_all().context("syncing log journal")?;
+        trace!(
+            "node={} synced journal from={from} entries={} bytes={}",
+            self.node_id,
+            entries.len(),
+            header.len() + bytes.len()
+        );
         Ok(())
     }
 
@@ -432,6 +443,11 @@ impl Storage {
         if offset != total {
             journal.set_len(offset)?;
             journal.sync_all()?;
+            warn!(
+                "node={} discarded incomplete journal frame offset={offset} bytes={}",
+                self.node_id,
+                total - offset
+            );
         }
         journal.seek(SeekFrom::End(0))?;
         Ok(log)

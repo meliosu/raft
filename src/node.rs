@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use log::{debug, info, trace, warn};
+use log::{Level, debug, info, log, trace, warn};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::{
@@ -357,7 +357,15 @@ impl Node {
                 .await?
                 .context("persisting log; node must stop on storage failure")?;
         }
+        let previous_tail = self.log.last_index();
         self.log.replace_prepared(from, entries)?;
+        if from <= previous_tail {
+            info!(
+                "node={} replaced log suffix from={from} last_log_index={previous_tail}->{}",
+                self.election.id,
+                self.log.last_index()
+            );
+        }
         self.election.set_log_tail(
             self.log.last_index(),
             self.log.term(self.log.last_index()).unwrap(),
@@ -381,6 +389,10 @@ impl Node {
             leader_http_port: self.config.http_bind.port(),
             ..Default::default()
         };
+        trace!(
+            "node={} sending independent heartbeat peer={peer} term={}",
+            request.leader_id, request.term
+        );
         self.heartbeats.spawn(async move {
             let reply = timeout(limit, client.append_entries(request, 0))
                 .await
@@ -396,10 +408,22 @@ impl Node {
         reply: Result<AppendEntriesResponse>,
     ) -> Result<()> {
         self.progress.get_mut(&peer).unwrap().heartbeat_in_flight = false;
+        let response = match reply {
+            Ok(response) => response,
+            Err(error) => {
+                trace!(
+                    "node={} independent heartbeat peer={peer} failed: {error}",
+                    self.election.id
+                );
+                return Ok(());
+            }
+        };
+        trace!(
+            "node={} independent heartbeat response peer={peer} term={} success={}",
+            self.election.id, response.term, response.success
+        );
         // Never credit a heartbeat to the outstanding append, even on success.
-        if let Ok(response) = reply
-            && response.term > self.election.hard.current_term
-        {
+        if response.term > self.election.hard.current_term {
             let mut next = self.election.clone();
             next.observe_term(response.term);
             self.commit_election(next).await?;
@@ -441,15 +465,29 @@ impl Node {
         let client = self.clients[&peer].clone();
         let rpc_timeout = self.config.rpc_timeout();
         self.calls.spawn(async move {
-            let (sent_term, prev_index, last_index, leader_commit, large) = match &outbound {
-                Outbound::Vote(r) => (r.term, 0, 0, 0, false),
-                Outbound::Append(r, batch_bytes) => (
-                    r.term,
-                    r.prev_log_index,
-                    r.prev_log_index + r.entries.len() as u64,
-                    r.leader_commit,
-                    *batch_bytes > MAX_BATCH_BYTES,
-                ),
+            let (rpc, sent_term, prev_index, last_index, leader_commit, large) = match &outbound {
+                Outbound::Vote(r) => {
+                    debug!(
+                        "node={} sending RequestVote peer={peer} term={} last_log_index={} last_log_term={}",
+                        r.candidate_id, r.term, r.last_log_index, r.last_log_term
+                    );
+                    ("RequestVote", r.term, 0, 0, 0, false)
+                }
+                Outbound::Append(r, batch_bytes) => {
+                    log!(
+                        if r.entries.is_empty() { Level::Trace } else { Level::Debug },
+                        "node={} sending AppendEntries peer={peer} term={} prev={} entries={} bytes={batch_bytes} leader_commit={}",
+                        r.leader_id, r.term, r.prev_log_index, r.entries.len(), r.leader_commit
+                    );
+                    (
+                        "AppendEntries",
+                        r.term,
+                        r.prev_log_index,
+                        r.prev_log_index + r.entries.len() as u64,
+                        r.leader_commit,
+                        *batch_bytes > MAX_BATCH_BYTES,
+                    )
+                }
             };
             let limit = if large {
                 rpc_timeout.max(LARGE_RPC_TIMEOUT)
@@ -468,7 +506,8 @@ impl Node {
             let reply = timeout(limit, call)
                 .await
                 .context("peer RPC timed out")
-                .and_then(|result| result);
+                .and_then(|result| result)
+                .with_context(|| format!("{rpc} term={sent_term}"));
             Completion {
                 peer,
                 sent_term,
@@ -497,11 +536,15 @@ impl Node {
                 }
                 let mut next = self.election.clone();
                 let response = next.request_vote(&request, Self::deadline(&self.config));
-                debug!(
-                    "node={} vote candidate={} term={} granted={}",
-                    next.id, request.candidate_id, request.term, response.vote_granted
-                );
                 self.commit_election(next).await?;
+                info!(
+                    "node={} received RequestVote candidate={} term={} response_term={} granted={}",
+                    self.election.id,
+                    request.candidate_id,
+                    request.term,
+                    response.term,
+                    response.vote_granted
+                );
                 let _ = reply.send(Ok(response));
             }
             Inbound::Append(request, reply) => {
@@ -540,6 +583,13 @@ impl Node {
                 );
                 self.commit_election(next).await?;
                 if !accepted {
+                    debug!(
+                        "node={} rejected AppendEntries leader={} term={} current_term={}",
+                        self.election.id,
+                        request.leader_id,
+                        request.term,
+                        self.election.hard.current_term
+                    );
                     let _ = reply.send(Ok(AppendEntriesResponse {
                         term: self.election.hard.current_term,
                         success: false,
@@ -550,15 +600,6 @@ impl Node {
                 }
                 self.leader_http_port = (request.leader_http_port != 0).then_some(request.leader_http_port);
                 let plan = self.log.plan_prepared_append(&request, entries)?;
-                trace!(
-                    "node={} AppendEntries leader={} term={} prev={} entries={} success={}",
-                    self.election.id,
-                    request.leader_id,
-                    request.term,
-                    request.prev_log_index,
-                    entry_count,
-                    plan.response.success
-                );
                 if let Some((from, entries)) = plan.mutation {
                     let large = entries.iter().map(PreparedEntry::batch_bytes).sum::<usize>() > MAX_BATCH_BYTES;
                     self.replace_prepared_suffix(from, entries).await?;
@@ -569,6 +610,20 @@ impl Node {
                     }
                 }
                 self.log.commit_index = plan.commit_index;
+                log!(
+                    if entry_count == 0 && plan.response.success {
+                        Level::Trace
+                    } else {
+                        Level::Debug
+                    },
+                    "node={} received AppendEntries leader={} term={} prev={} entries={entry_count} leader_commit={} success={}",
+                    self.election.id,
+                    request.leader_id,
+                    request.term,
+                    request.prev_log_index,
+                    request.leader_commit,
+                    plan.response.success
+                );
                 let _ = reply.send(Ok(plan.response));
             }
             Inbound::Propose(command, reply) => {
@@ -652,6 +707,10 @@ impl Node {
             return Ok(());
         }
         if self.pending.len() >= MAX_PENDING {
+            debug!(
+                "node={} proposal queue full pending={MAX_PENDING}",
+                self.election.id
+            );
             reply.fail(ClientError::Busy);
             return Ok(());
         }
@@ -701,6 +760,11 @@ impl Node {
         }
         self.replace_prepared_suffix(index, vec![entry]).await?;
         self.pending.insert(index, Pending { term, reply });
+        debug!(
+            "node={} appended proposal term={term} index={index} pending={}",
+            self.election.id,
+            self.pending.len()
+        );
         Ok(())
     }
 
@@ -720,13 +784,13 @@ impl Node {
             Err(error) => {
                 if self.unreachable.insert(completion.peer) {
                     warn!(
-                        "node={} peer={} RPC failed: {error}",
+                        "node={} peer={} RPC failed: {error:#}",
                         self.config.id(),
                         completion.peer
                     );
                 } else {
                     debug!(
-                        "node={} peer={} RPC still failing: {error}",
+                        "node={} peer={} RPC still failing: {error:#}",
                         self.config.id(),
                         completion.peer
                     );
@@ -742,9 +806,34 @@ impl Node {
         let mut next = self.election.clone();
         match &reply {
             Reply::Vote(response) => {
+                debug!(
+                    "node={} RequestVote response peer={} sent_term={} term={} granted={}",
+                    next.id,
+                    completion.peer,
+                    completion.sent_term,
+                    response.term,
+                    response.vote_granted
+                );
                 next.vote_response(completion.peer, completion.sent_term, response)
             }
-            Reply::Append(response) => next.observe_term(response.term),
+            Reply::Append(response) => {
+                let heartbeat = completion.prev_index == completion.last_index;
+                log!(
+                    if heartbeat && response.success {
+                        Level::Trace
+                    } else {
+                        Level::Debug
+                    },
+                    "node={} AppendEntries response peer={} sent_term={} term={} last_index={} success={}",
+                    next.id,
+                    completion.peer,
+                    completion.sent_term,
+                    response.term,
+                    completion.last_index,
+                    response.success
+                );
+                next.observe_term(response.term)
+            }
         }
         // A higher response term is authoritative even for an obsolete RPC.
         self.commit_election(next).await?;
@@ -779,6 +868,14 @@ impl Node {
                     .max(1)
                     .min(completion.prev_index)
                     .max(progress.match_index + 1);
+                debug!(
+                    "node={} replication conflict peer={} conflict_index={} conflict_term={} next_index={}",
+                    self.election.id,
+                    completion.peer,
+                    response.conflict_index,
+                    response.conflict_term,
+                    progress.next_index
+                );
             }
         }
         Ok(())
@@ -896,6 +993,17 @@ impl Node {
                 Ok(())
             };
             self.last_applied = index;
+            debug!(
+                "node={} applied {} term={} index={index} result={}",
+                self.election.id,
+                if entry.command.is_some() {
+                    "command"
+                } else {
+                    "noop"
+                },
+                entry.term,
+                result.as_ref().map_or_else(|error| error.code, |_| "ok")
+            );
 
             if let Some(pending) = self.pending.remove(&index) {
                 if pending.reply.is_closed() {
@@ -943,6 +1051,10 @@ impl Node {
                 && (self.election.role != Role::Leader
                     || pending.term != self.election.hard.current_term)
             {
+                debug!(
+                    "node={} proposal outcome unknown term={} index={index}",
+                    self.election.id, pending.term
+                );
                 pending.reply.fail(ClientError::OutcomeUnknown);
             } else {
                 self.pending.insert(index, pending);
@@ -965,6 +1077,16 @@ impl Node {
                     before.current_term,
                     snapshot.current_term,
                     snapshot.leader_id
+                );
+            }
+            if before.commit_index != snapshot.commit_index {
+                debug!(
+                    "node={} term={} commit_index={}->{} last_applied={}",
+                    snapshot.node_id,
+                    snapshot.current_term,
+                    before.commit_index,
+                    snapshot.commit_index,
+                    snapshot.last_applied
                 );
             }
             self.status.send_replace(snapshot);
