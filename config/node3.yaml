@@ -1,5 +1,5 @@
 node_id: 3
-http_bind: 10.92.108.240:8003
+http_bind: localhost:8003
 data_dir: data/node-3
 heartbeat_interval_ms: 50
 election_timeout_min_ms: 150
@@ -7,8 +7,8 @@ election_timeout_max_ms: 300
 rpc_timeout_ms: 150
 nodes:
   - id: 1
-    address: http://10.92.108.104:22231
+    address: http://localhost:8001
   - id: 2
-    address: http://10.92.108.104:22232
+    address: http://localhost:8002
   - id: 3
-    address: http://10.92.108.240:8003
+    address: http://localhost:8003
