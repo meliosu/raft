@@ -1,10 +1,10 @@
 node_id: 1
-http_bind: localhost:8001
+http_bind: 127.0.0.1:8001
 data_dir: data/node-1
-heartbeat_interval_ms: 50
+heartbeat_interval_ms: 30
 election_timeout_min_ms: 150
 election_timeout_max_ms: 300
-rpc_timeout_ms: 150
+rpc_timeout_ms: 100
 nodes:
   - id: 1
     address: http://localhost:8001
