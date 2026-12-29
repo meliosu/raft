@@ -127,7 +127,8 @@ struct Progress {
     next_index: u64,
     match_index: u64,
     ack_commit: u64,
-    retry_at: Instant,
+    retry_at: Option<Instant>,
+    heartbeat_in_flight: bool,
 }
 
 struct Pending {
@@ -175,6 +176,7 @@ pub struct Node {
     in_flight: HashSet<u64>,
     unreachable: HashSet<u64>,
     calls: JoinSet<Completion>,
+    heartbeats: JoinSet<(u64, Result<AppendEntriesResponse>)>,
     next_heartbeat: Instant,
     // The local log can extend past the last entry released for replication.
     replication_index: u64,
@@ -268,6 +270,7 @@ impl Node {
                 in_flight: HashSet::new(),
                 unreachable: HashSet::new(),
                 calls: JoinSet::new(),
+                heartbeats: JoinSet::new(),
                 next_heartbeat: Instant::now(),
                 replication_index: 0,
                 leader_term: None,
@@ -322,6 +325,7 @@ impl Node {
             // Obsolete transfers must not block a peer if this node wins a
             // later election before the large RPC deadline expires.
             self.calls = JoinSet::new();
+            self.heartbeats = JoinSet::new();
             self.in_flight.clear();
         }
         Ok(())
@@ -361,45 +365,46 @@ impl Node {
         Ok(())
     }
 
-    // A liveness-only AppendEntries proves no log progress. It can run alongside
-    // a large append without updating next_index, match_index, or ack_commit.
-    async fn heartbeat(
-        client: &PeerClient,
-        term: u64,
-        leader_id: u64,
-        leader_http_port: u16,
-        limit: Duration,
-    ) -> Result<AppendEntriesResponse> {
+    // A stalled append or its retry delay must not suppress leader contact.
+    // Allow one independent, empty AppendEntries per peer. It proves no prefix.
+    fn send_heartbeat(&mut self, peer: u64) {
+        let progress = self.progress.get_mut(&peer).unwrap();
+        if progress.heartbeat_in_flight {
+            return;
+        }
+        progress.heartbeat_in_flight = true;
+        let client = self.clients[&peer].clone();
+        let limit = self.config.rpc_timeout();
         let request = AppendEntriesRequest {
-            term,
-            leader_id,
-            leader_http_port,
+            term: self.election.hard.current_term,
+            leader_id: self.election.id,
+            leader_http_port: self.config.http_bind.port(),
             ..Default::default()
         };
-        timeout(limit, client.append_entries(request, 0))
-            .await
-            .context("heartbeat timed out")?
+        self.heartbeats.spawn(async move {
+            let reply = timeout(limit, client.append_entries(request, 0))
+                .await
+                .context("heartbeat timed out")
+                .and_then(|result| result);
+            (peer, reply)
+        });
     }
 
-    async fn heartbeat_until_new_term(
-        client: PeerClient,
-        term: u64,
-        leader_id: u64,
-        leader_http_port: u16,
-        limit: Duration,
-        period: Duration,
-    ) -> AppendEntriesResponse {
-        let mut ticks = interval_at(Instant::now(), period);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            ticks.tick().await;
-            if let Ok(response) =
-                Self::heartbeat(&client, term, leader_id, leader_http_port, limit).await
-                && response.term > term
-            {
-                return response;
-            }
+    async fn handle_heartbeat(
+        &mut self,
+        peer: u64,
+        reply: Result<AppendEntriesResponse>,
+    ) -> Result<()> {
+        self.progress.get_mut(&peer).unwrap().heartbeat_in_flight = false;
+        // Never credit a heartbeat to the outstanding append, even on success.
+        if let Ok(response) = reply
+            && response.term > self.election.hard.current_term
+        {
+            let mut next = self.election.clone();
+            next.observe_term(response.term);
+            self.commit_election(next).await?;
         }
+        Ok(())
     }
 
     async fn finish_with_heartbeats<T>(&mut self, mut job: JoinHandle<T>) -> Result<T> {
@@ -408,33 +413,23 @@ impl Node {
         }
 
         let period = Duration::from_millis(self.config.heartbeat_interval_ms);
-        tokio::select! {
-            result = &mut job => return Ok(result?),
-            _ = tokio::time::sleep(period) => {}
-        }
-        let leader_id = self.election.id;
-        let term = self.election.hard.current_term;
-        let limit = self.config.rpc_timeout();
-        let mut heartbeats = JoinSet::new();
-        for client in self.clients.values() {
-            heartbeats.spawn(Self::heartbeat_until_new_term(
-                client.clone(),
-                term,
-                leader_id,
-                self.config.http_bind.port(),
-                limit,
-                period,
-            ));
-        }
-        tokio::select! {
-            result = &mut job => Ok(result?),
-            result = heartbeats.join_next() => {
-                let response = result.context("no heartbeat tasks")??;
-                drop(heartbeats);
-                let mut next = self.election.clone();
-                next.observe_term(response.term);
-                self.commit_election(next).await?;
-                Ok(job.await?)
+        let mut ticks = interval_at(Instant::now() + period, period);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                result = &mut job => return Ok(result?),
+                _ = ticks.tick() => {
+                    for peer in self.progress.keys().copied().collect::<Vec<_>>() {
+                        self.send_heartbeat(peer);
+                    }
+                }
+                result = self.heartbeats.join_next(), if !self.heartbeats.is_empty() => {
+                    let (peer, reply) = result.context("heartbeat task disappeared")??;
+                    self.handle_heartbeat(peer, reply).await?;
+                    if self.election.role != Role::Leader {
+                        return Ok(job.await?);
+                    }
+                }
             }
         }
     }
@@ -445,9 +440,6 @@ impl Node {
         }
         let client = self.clients[&peer].clone();
         let rpc_timeout = self.config.rpc_timeout();
-        let period = Duration::from_millis(self.config.heartbeat_interval_ms);
-        let leader_id = self.election.id;
-        let leader_http_port = self.config.http_bind.port();
         self.calls.spawn(async move {
             let (sent_term, prev_index, last_index, leader_commit, large) = match &outbound {
                 Outbound::Vote(r) => (r.term, 0, 0, 0, false),
@@ -467,30 +459,16 @@ impl Node {
             let call = async {
                 match outbound {
                     Outbound::Vote(body) => client.request_vote(body).await.map(Reply::Vote),
-                    Outbound::Append(body, batch_bytes) => {
-                        client.append_entries(body, batch_bytes).await.map(Reply::Append)
-                    }
+                    Outbound::Append(body, batch_bytes) => client
+                        .append_entries(body, batch_bytes)
+                        .await
+                        .map(Reply::Append),
                 }
             };
-            let call = async {
-                timeout(limit, call).await.context("peer RPC timed out")?
-            };
-            let reply = if large {
-                let keep_alive = Self::heartbeat_until_new_term(
-                    client.clone(),
-                    sent_term,
-                    leader_id,
-                    leader_http_port,
-                    rpc_timeout,
-                    period,
-                );
-                tokio::select! {
-                    reply = call => reply,
-                    response = keep_alive => Ok(Reply::Append(response)),
-                }
-            } else {
-                call.await
-            };
+            let reply = timeout(limit, call)
+                .await
+                .context("peer RPC timed out")
+                .and_then(|result| result);
             Completion {
                 peer,
                 sent_term,
@@ -754,8 +732,9 @@ impl Node {
                     );
                 }
                 if let Some(progress) = self.progress.get_mut(&completion.peer) {
-                    progress.retry_at =
-                        Instant::now() + Duration::from_millis(self.config.heartbeat_interval_ms);
+                    progress.retry_at = Some(
+                        Instant::now() + Duration::from_millis(self.config.heartbeat_interval_ms),
+                    );
                 }
                 return Ok(());
             }
@@ -779,6 +758,7 @@ impl Node {
             let Some(progress) = self.progress.get_mut(&completion.peer) else {
                 return Ok(());
             };
+            progress.retry_at = None;
             if response.success {
                 progress.match_index = progress.match_index.max(completion.last_index);
                 progress.next_index = progress.match_index + 1;
@@ -851,7 +831,8 @@ impl Node {
                         next_index: self.log.last_index() + 1,
                         match_index: 0,
                         ack_commit: 0,
-                        retry_at: Instant::now(),
+                        retry_at: None,
+                        heartbeat_in_flight: false,
                     },
                 )
             })
@@ -996,8 +977,12 @@ impl Node {
         let now = Instant::now();
         let peers: Vec<_> = self.progress.keys().copied().collect();
         for peer in peers {
+            let busy = self.in_flight.contains(&peer);
+            if heartbeat && (busy || self.progress[&peer].retry_at.is_some()) {
+                self.send_heartbeat(peer);
+            }
             let progress = &self.progress[&peer];
-            if self.in_flight.contains(&peer) || now < progress.retry_at {
+            if busy || progress.retry_at.is_some_and(|retry| now < retry) {
                 continue;
             }
             if !heartbeat
@@ -1043,6 +1028,10 @@ impl Node {
                 }
                 result = self.calls.join_next(), if !self.calls.is_empty() => {
                     self.handle_completion(result.context("RPC task disappeared")?.context("RPC task panicked")?).await?;
+                }
+                result = self.heartbeats.join_next(), if !self.heartbeats.is_empty() => {
+                    let (peer, reply) = result.context("heartbeat task disappeared")??;
+                    self.handle_heartbeat(peer, reply).await?;
                 }
                 _ = sleep_until(deadline) => {
                     if self.election.role != Role::Leader {
@@ -1224,6 +1213,46 @@ mod tests {
         assert_eq!(node.election.hard.current_term, term + 1);
         node.maintain().await.unwrap();
         assert!(node.progress.is_empty());
+    }
+
+    #[tokio::test]
+    async fn independent_heartbeats_are_bounded_and_only_observe_terms() {
+        let (_dir, mut node, _) = node(3).await;
+        become_leader(&mut node).await;
+        let term = node.election.hard.current_term;
+        node.in_flight.insert(2);
+        let retry = Instant::now() + Duration::from_secs(1);
+        node.progress.get_mut(&3).unwrap().retry_at = Some(retry);
+        node.replicate(true).unwrap();
+        node.replicate(true).unwrap();
+        assert_eq!(node.heartbeats.len(), 2);
+
+        let response = AppendEntriesResponse {
+            term,
+            success: true,
+            conflict_index: 0,
+            conflict_term: 0,
+        };
+        node.handle_heartbeat(2, Ok(response)).await.unwrap();
+        assert!(node.in_flight.contains(&2));
+        assert!(!node.progress[&2].heartbeat_in_flight);
+        assert_eq!(node.progress[&2].match_index, 0);
+        assert_eq!(node.progress[&3].retry_at, Some(retry));
+
+        node.handle_heartbeat(
+            3,
+            Ok(AppendEntriesResponse {
+                term: term + 1,
+                success: false,
+                ..response
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(node.election.role, Role::Follower);
+        assert_eq!(node.election.hard.current_term, term + 1);
+        assert!(node.heartbeats.is_empty());
+        assert!(node.in_flight.is_empty());
     }
 
     #[tokio::test]

@@ -152,19 +152,12 @@ async fn get_log(State(state): State<ApiState>) -> Result<Response, ApiError> {
     .await
     .map_err(|_| unavailable())??;
     tokio::task::spawn_blocking(move || {
-        // Reuse the request schema to omit internal lease timestamps and
-        // versions. Legacy unconditional writes have no operation tag.
+        // Plain writes can be untagged or explicitly tagged "query". Only
+        // expose their key and value, in local log order, including repeats.
         let entries: Vec<_> = commands
             .into_iter()
-            .filter_map(|mut command| {
-                let op = command
-                    .as_object_mut()?
-                    .remove("op")
-                    .unwrap_or_else(|| json!("query"));
-                let mut entry = KeyValueCommand::normalize(op.as_str()?, command).ok()?;
-                entry["op"] = op;
-                Some(entry)
-            })
+            .filter(|command| command.get("op").is_none_or(|op| op == "query"))
+            .filter_map(|command| KeyValueCommand::normalize("query", command).ok())
             .collect();
         ([(header::CACHE_CONTROL, "no-store")], Json(entries)).into_response()
     })
@@ -335,27 +328,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn log_matches_openapi_example_and_excludes_internal_metadata() {
-        let (app, mut receiver) = app();
-        let call =
-            tokio::spawn(app.oneshot(Request::builder().uri("/log").body(Body::empty()).unwrap()));
-        let Inbound::ReadCommands(reply) = receiver.recv().await.unwrap() else {
-            panic!("expected local log request")
-        };
-        reply.send(vec![
-            json!({"key":"k","value":false}),
-            json!({"op":"cas","key":"k","expected":false,"new":null}),
-            json!({"op":"lock","key":"k","owner_id":"example-token","ttl":2.5,"stamp":{"term":1,"version":3,"elapsed_ns":4}}),
-            json!({"op":"release","key":"k","owner_id":"example-token","stamp":{"term":1,"version":3,"elapsed_ns":5}}),
-        ]).unwrap();
-        let response = call.await.unwrap().unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    async fn log_matches_openapi_examples_and_excludes_other_commands() {
         let spec: Value =
             serde_json::from_str(include_str!("../openapi/client_openapi.json")).unwrap();
         let media =
             &spec["paths"]["/log"]["get"]["responses"]["200"]["content"]["application/json"];
-        assert_eq!(body(response).await, media["example"]);
+        let writes = vec![
+            json!({"key":"counter","value":1}),
+            json!({"op":"cas","key":"counter","expected":1,"new":3}),
+            json!({"op":"lock","key":"k","owner_id":"token","ttl":2.5}),
+            json!({"op":"query","key":"counter","value":2,"extra":false}),
+            json!({"op":"release","key":"k","owner_id":"token"}),
+        ];
+        for (uri, commands, example) in [
+            ("/log", vec![], "empty"),
+            ("/log", writes.clone(), "writes"),
+            ("/log?view=commands", writes, "writes"),
+        ] {
+            let (app, mut receiver) = app();
+            let call =
+                tokio::spawn(app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()));
+            let Inbound::ReadCommands(reply) = receiver.recv().await.unwrap() else {
+                panic!("expected local log request")
+            };
+            reply.send(commands).unwrap();
+            let response = call.await.unwrap().unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(body(response).await, media["examples"][example]["value"]);
+        }
     }
 
     #[tokio::test]

@@ -109,7 +109,7 @@ async fn in_memory_binary_reads_config_and_commits_without_a_state_directory() {
     }
     assert_eq!(
         request(address, "GET", "/query?key=example", "").unwrap(),
-        (200, expected)
+        (200, expected.clone())
     );
     assert_eq!(
         request(
@@ -137,14 +137,7 @@ async fn in_memory_binary_reads_config_and_commits_without_a_state_directory() {
     );
     assert_eq!(
         request(address, "GET", "/log", "").unwrap(),
-        (
-            200,
-            json!([
-                {"op":"query","key":"example","value":{"ok":true}},
-                {"op":"cas","key":"example","expected":{"ok":true},"new":null},
-                {"op":"query","key":"large","value":large["value"]}
-            ])
-        )
+        (200, json!([expected, large]))
     );
     drop(child);
     assert!(!state.exists());

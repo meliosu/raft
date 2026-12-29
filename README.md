@@ -75,24 +75,21 @@ curl -sS "$url/query?key=example"
 - `GET /query?key=...` requires a nonempty key. A stored null returns 200.
   A missing key returns `404 not_found`. Reads use the leader's locally applied
   state and can be stale during partitions or recovery.
-- `GET /log` returns the local node's proposals in log order, including on
-  followers. Each entry contains an `op` matching the POST route and its input
-  fields. The array includes uncommitted proposals and failed preconditions,
-  so an entry alone cannot confirm success. Raft no-ops and internal lease
-  metadata are omitted. The response is unpaginated.
+- `GET /log` returns the local node's unconditional `POST /query` writes in log
+  order, including repeated writes. It works on followers without redirecting.
+  The response is an unpaginated array of `key` and `value` pairs, or `[]` if
+  there are no writes. CAS, lease and Raft no-op entries are excluded. Example:
 
 ```json
 [
-  {"op":"query","key":"k","value":false},
-  {"op":"cas","key":"k","expected":false,"new":null},
-  {"op":"lock","key":"k","owner_id":"example-token","ttl":2.5},
-  {"op":"release","key":"k","owner_id":"example-token"}
+  {"key":"counter","value":1},
+  {"key":"counter","value":2}
 ]
 ```
 
-**Restrict access to `/log` on every node.** It returns full owner tokens.
-Anyone who can read the log and submit requests can renew or release another
-client's active lease. The endpoint sends `Cache-Control: no-store`.
+The local log can lag the leader and include uncommitted or unapplied writes.
+An entry alone cannot confirm success. Restrict access to `/log` on every node:
+it exposes historical values. The endpoint sends `Cache-Control: no-store`.
 
 All POSTs return **200 only after quorum commitment and local application**.
 The response contains the operation's `leader_log_index`. Failed comparisons
@@ -300,8 +297,9 @@ writes.
 
 Replication batches up to 64 entries using a 128 KiB target. A command that
 exceeds the batch budget is sent by itself. Each peer has at most one data
-append outstanding; the leader can send separate heartbeats while a large append
-is in progress. Conflict-term hints accelerate catch-up. Large appends allow at
+append outstanding. While an RPC is pending or waiting for retry, the leader
+can send one independent heartbeat per peer at a time. These heartbeats do not
+acknowledge entries. Conflict-term hints accelerate catch-up. Large appends allow at
 least three minutes per RPC.
 
 Start a Docker cluster with modern Docker Compose v2 or newer:
