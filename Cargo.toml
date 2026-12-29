@@ -11,22 +11,15 @@ clap = { version = "4", features = ["derive", "env"] }
 crc32fast = "1"
 env_logger = "0.11"
 fs2 = "0.4"
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 log = "0.4"
 mime = "0.3"
-prost = "0.14"
 rand = "0.9"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_yaml = "0.9"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "io-util"] }
-tokio-stream = { version = "0.1", features = ["net"] }
 tokio-util = "0.7"
-tonic = "0.14"
-tonic-prost = "0.14"
-
-[build-dependencies]
-protoc-bin-vendored = "3"
-tonic-prost-build = "0.14"
 
 [dev-dependencies]
 tempfile = "3"

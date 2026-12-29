@@ -1,11 +1,13 @@
 node_id: 3
-grpc_bind: 127.0.0.1:50053
-http_bind: 127.0.0.1:8083
+http_bind: 10.92.108.240:8003
 data_dir: data/node-3
+heartbeat_interval_ms: 150
+election_timeout_min_ms: 750
+election_timeout_max_ms: 1500
 nodes:
   - id: 1
-    address: http://127.0.0.1:50051
+    address: http://10.92.108.104:22231
   - id: 2
-    address: http://127.0.0.1:50052
+    address: http://10.92.108.104:22232
   - id: 3
-    address: http://127.0.0.1:50053
+    address: http://10.92.108.240:8003

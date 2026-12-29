@@ -1,7 +1,6 @@
 FROM rust:1.98-bookworm AS builder
 WORKDIR /app
-COPY Cargo.toml Cargo.lock build.rs ./
-COPY proto ./proto
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN cargo build --release --locked
 
@@ -16,6 +15,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends bash curl hostn
 COPY --from=builder /app/target/release/raft /usr/local/bin/raft
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint
 USER raft
-EXPOSE 50051 8080
+EXPOSE 8080
 ENTRYPOINT ["bash", "/usr/local/bin/entrypoint"]
 CMD ["--config", "/config/cluster.yaml"]

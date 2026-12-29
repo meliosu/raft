@@ -6,8 +6,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use axum::http::Uri;
 use serde::Deserialize;
-use tonic::transport::Endpoint;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,7 +20,7 @@ pub struct Peer {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub node_id: Option<u64>,
-    pub grpc_bind: SocketAddr,
+    /// Shared HTTP listener for client requests and Raft RPCs.
     pub http_bind: SocketAddr,
     pub data_dir: PathBuf,
     #[serde(skip)]
@@ -36,7 +36,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             node_id: None,
-            grpc_bind: "0.0.0.0:50051".parse().unwrap(),
             http_bind: "0.0.0.0:8080".parse().unwrap(),
             data_dir: "data".into(),
             asynchronous_commit: false,
@@ -69,31 +68,19 @@ impl Config {
         for node in &self.nodes {
             ensure!(node.id > 0, "node IDs must be positive");
             ensure!(ids.insert(node.id), "duplicate node ID {}", node.id);
+            let uri = node.address.parse::<Uri>().context("invalid peer address")?;
             ensure!(
-                addresses.insert(&node.address),
-                "duplicate node address {}",
-                node.address
-            );
-            let endpoint =
-                Endpoint::from_shared(node.address.clone()).context("invalid gRPC address")?;
-            ensure!(
-                endpoint.uri().scheme_str() == Some("http"),
+                uri.scheme_str() == Some("http"),
                 "addresses must use http:// (TLS is not configured)"
             );
-            ensure!(
-                endpoint.uri().authority().is_some(),
-                "address must include a host"
-            );
-            ensure!(
-                endpoint.uri().path() == "/",
-                "gRPC address must not include a path"
-            );
+            let authority = uri.authority().context("address must include a host")?;
+            ensure!(!authority.host().is_empty() && !authority.as_str().contains('@'),
+                "peer address must include a host without credentials");
+            ensure!(uri.path() == "/" && uri.query().is_none(),
+                "peer address must not include a path or query");
+            ensure!(addresses.insert(authority.clone()), "duplicate node address {}", node.address);
         }
         ensure!(ids.contains(&id), "node_id {id} is absent from nodes");
-        ensure!(
-            self.grpc_bind != self.http_bind,
-            "gRPC and HTTP bind addresses must differ"
-        );
         ensure!(
             self.heartbeat_interval_ms > 0,
             "heartbeat interval must be positive"

@@ -3,12 +3,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::Parser;
 use log::{error, info};
-use raft::{
-    api, config::Config, node::Node, proto::election_server::ElectionServer,
-    replication::MAX_RPC_BYTES, transport::ElectionService,
-};
+use raft::{api, config::Config, node::Node, transport};
 use tokio::{net::TcpListener, task::JoinSet};
-use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
@@ -53,14 +49,11 @@ async fn run() -> Result<()> {
     }
     config.asynchronous_commit = args.asynchronous_commit;
     config.validate()?;
-    let grpc_listener = TcpListener::bind(config.grpc_bind)
-        .await
-        .context("binding gRPC listener")?;
-    let http_listener = TcpListener::bind(config.http_bind)
+    let listener = TcpListener::bind(config.http_bind)
         .await
         .context("binding HTTP listener")?;
     // Advertise the actual HTTP port even when the OS selected it.
-    config.http_bind = http_listener.local_addr()?;
+    config.http_bind = listener.local_addr()?;
     let (node, sender, status) = if args.in_memory {
         Node::new_in_memory(config.clone()).await?
     } else {
@@ -70,32 +63,12 @@ async fn run() -> Result<()> {
     let mut tasks = JoinSet::new();
     let token = shutdown.clone();
     tasks.spawn(async move { node.run(token).await });
-    let service = ElectionServer::new(ElectionService::new(sender.clone(), config.rpc_timeout()))
-        .max_decoding_message_size(MAX_RPC_BYTES)
-        .max_encoding_message_size(MAX_RPC_BYTES);
-    let token = shutdown.clone();
-    tasks.spawn(async move {
-        tonic::transport::Server::builder()
-            .concurrency_limit_per_connection(64)
-            .add_service(service)
-            .serve_with_incoming_shutdown(
-                TcpListenerStream::new(grpc_listener),
-                token.cancelled_owned(),
-            )
-            .await
-            .context("gRPC server")
-    });
-    let token = shutdown.clone();
-    tasks.spawn(async move {
-        axum::serve(http_listener, api::router(status, sender))
-            .with_graceful_shutdown(token.cancelled_owned())
-            .await
-            .context("HTTP server")
-    });
+    let app = api::router(status, sender.clone())
+        .merge(transport::router(sender, config.rpc_timeout()));
+    tasks.spawn(transport::serve(listener, app, shutdown.clone()));
     info!(
-        "node={} listening grpc={} http={} members={} data={}",
+        "node={} listening http={} members={} data={}",
         config.id(),
-        config.grpc_bind,
         config.http_bind,
         config.nodes.len(),
         if args.in_memory {

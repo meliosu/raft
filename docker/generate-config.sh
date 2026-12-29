@@ -17,7 +17,6 @@ mkdir -p "$config_dir" "$data_dir"
 temporary="$config_dir/cluster.yaml.tmp"
 trap 'rm -f "$temporary"' EXIT
 cat > "$temporary" <<'YAML'
-grpc_bind: 0.0.0.0:50051
 http_bind: 0.0.0.0:8080
 data_dir: /data
 heartbeat_interval_ms: 150
@@ -27,7 +26,7 @@ rpc_timeout_ms: 300
 nodes:
 YAML
 for (( id=1; id<=count; id++ )); do
-    printf '  - id: %s\n    address: "http://%s-%s:50051"\n' "$id" "$prefix" "$id" >> "$temporary"
+    printf '  - id: %s\n    address: "http://%s-%s:8080"\n' "$id" "$prefix" "$id" >> "$temporary"
     mkdir -p "$data_dir/node-$id"
     # Runtime containers run as uid 10001. Allow local script tests as a regular user.
     if (( EUID == 0 )); then chown 10001:10001 "$data_dir/node-$id"; fi

@@ -1,11 +1,11 @@
 # Raft replicated log in Rust
 
-A small Raft node using Tokio, tonic/prost gRPC, Axum, and
+A small Raft node using Tokio, Axum, Hyper, and
 `log`/`env_logger`. The cluster has fixed membership. Each node starts as a
 follower, uses a randomized election timeout, votes once per term, and becomes
 leader after receiving a strict majority of the configured members' votes.
 
-The gRPC service has `RequestVote` and `AppendEntries`. Empty AppendEntries
+Peers exchange `RequestVote` and `AppendEntries` as JSON over HTTP. Empty AppendEntries
 requests serve as heartbeats; nonempty requests replicate JSON commands. Logs,
 terms, and votes survive restarts by default. Committed commands are applied to
 a pluggable state machine; the default is a JSON key-value store.
@@ -13,7 +13,10 @@ Snapshots, log compaction, membership changes, client deduplication, and
 linearizable reads are not implemented. The entire log is retained in memory;
 in disk-backed mode, the journal also grows on disk.
 
-Run locally with Rust 1.88 or newer (a vendored `protoc` is used automatically):
+Run locally with Rust 1.88 or newer:
+For the loopback example below, set each node's `http_bind` to `127.0.0.1`
+with port `8001`, `8002`, or `8003` respectively. Use the corresponding
+`http://127.0.0.1:<port>` addresses in all three membership lists.
 
 ```bash
 cargo build --locked
@@ -21,7 +24,7 @@ cargo build --locked
 RUST_LOG=info ./target/debug/raft --config config/node1.yaml
 RUST_LOG=info ./target/debug/raft --config config/node2.yaml
 RUST_LOG=info ./target/debug/raft --config config/node3.yaml
-curl 'http://127.0.0.1:8081/query?key=example'
+curl 'http://127.0.0.1:8001/query?key=example'
 ```
 
 For a disposable, **in-memory** node:
@@ -51,7 +54,7 @@ For example, on a fresh cluster with node 2 as leader, the election no-op takes
 index 1. The next two writes return their respective Raft log indices.
 
 ```bash
-url=http://127.0.0.1:8082
+url=http://127.0.0.1:8002
 curl -sS "$url/query" -H 'Content-Type: application/json' \
   -d '{"key":"example","value":{"count":1}}'
 # {"leader_log_index":2}
@@ -99,7 +102,7 @@ on the heartbeat interval. The wait for application is unchanged.
 
 For the other routes, a follower redirects with **307** when it knows the leader. Resend the same
 method and body only to a trusted cluster address. The `Location` header uses
-the leader's configured gRPC host and advertised HTTP port, preserving the
+the leader's configured peer host and advertised HTTP port, preserving the
 request path and query string. The host and port must be reachable by the
 client. With Compose, these addresses are internal to the Compose network.
 From the host, use the corresponding published loopback port.
@@ -148,6 +151,45 @@ key, using only replicated timestamps. A new leader conservatively waits a
 full inherited TTL from its own no-op before allowing expiry. Failover can
 therefore delay acquisition. Explicit release and renewal remain available
 to the owner after the no-op applies.
+
+## Raft peer HTTP API
+
+Both peer endpoints accept `POST` with `Content-Type: application/json` on
+the same `http_bind` listener as the client API. **Restrict `/raft/` to cluster
+members.** These requests can change terms, votes, and logs. The node does
+not authenticate peers or provide TLS.
+
+`POST /raft/request-vote` asks a peer for its vote:
+
+```json
+{"term":3,"candidate_id":2,"last_log_index":0,"last_log_term":0}
+```
+
+The reply is `{"term":3,"vote_granted":true}`. A denied vote also returns
+HTTP 200, with `vote_granted:false` and the peer's current term.
+
+`POST /raft/append-entries` replicates a batch or sends a heartbeat:
+
+```json
+{
+  "term":3,"leader_id":2,"leader_http_port":8080,
+  "prev_log_index":0,"prev_log_term":0,"leader_commit":1,
+  "entries":[{"term":3},{"term":3,"command":{"op":"query","key":"k","value":42}}]
+}
+```
+
+Use `entries:[]` for a heartbeat. Omitting `command` marks a no-op;
+`"command":null` carries a JSON null command. A successful reply looks like
+`{"term":3,"success":true,"conflict_index":0,"conflict_term":0}`.
+Stale terms and log mismatches return HTTP 200 with `success:false`. For a
+conflicting prefix, `conflict_index` is the first index of `conflict_term`;
+if the prefix is missing, it is the next available index and `conflict_term` is zero.
+
+HTTP errors include 400 for malformed JSON, 413 for oversized bodies, 415 for
+unsupported content types, 422 for invalid RPC fields or membership, 503 if
+the Raft task is unavailable, and 504 if it times out. Vote requests and RPC
+responses are limited to 4 KiB. AppendEntries allows 1 GiB plus 1 KiB for
+JSON metadata.
 
 ## State machines
 
@@ -207,7 +249,6 @@ YAML configuration contains all members, **including the local node**. Example:
 
 ```yaml
 node_id: 1
-grpc_bind: 0.0.0.0:50051
 http_bind: 0.0.0.0:8080
 data_dir: data/node-1
 heartbeat_interval_ms: 150
@@ -216,15 +257,21 @@ election_timeout_max_ms: 1500
 rpc_timeout_ms: 300
 nodes:
   - id: 1
-    address: http://node1:50051
+    address: http://node1:8080
   - id: 2
-    address: http://node2:50051
+    address: http://node2:8080
   - id: 3
-    address: http://node3:50051
+    address: http://node3:8080
 ```
 
-The timing and bind fields shown above are the defaults. IDs must be unique,
-positive integers and peer addresses must be unique HTTP gRPC URLs. Unknown
+`http_bind` defaults to `0.0.0.0:8080`. **Upgrade all members together**:
+the JSON peer protocol is incompatible with earlier gRPC nodes. Remove any
+`grpc_bind` setting and point peer URLs or port forwards at each node's HTTP
+port. Existing journal and voting state formats are unchanged.
+
+The timing fields shown above are the defaults. IDs must be unique,
+positive integers and peer addresses must be unique `http://host[:port]`
+base URLs without a path or query. Unknown
 YAML fields, invalid membership, and invalid timing are rejected at startup.
 Choose timeouts well above expected network latency and storage sync latency;
 the minimum election timeout must exceed three heartbeat intervals and the RPC
@@ -255,12 +302,7 @@ Replication batches up to 64 entries using a 128 KiB target. A command that
 exceeds the batch budget is sent by itself. Each peer has at most one data
 append outstanding; the leader can send separate heartbeats while a large append
 is in progress. Conflict-term hints accelerate catch-up. Large appends allow at
-least three minutes per RPC. The gRPC limit allows 1 GiB plus room for protobuf
-metadata. Upgrade all replicas before sending commands that exceed the earlier
-limits or use a boolean value. Membership is trusted;
-there is no authentication or TLS, so use a private network. The RPC change
-replaces Heartbeat rather than supporting rolling upgrades from election-only
-nodes: upgrade all nodes together.
+least three minutes per RPC.
 
 Start a Docker cluster with modern Docker Compose v2 or newer:
 
@@ -289,9 +331,9 @@ peer addresses; each entrypoint matches its IP to these DNS names to determine
 its stable node ID. The project name can be changed with `docker compose -p ...`
 or `COMPOSE_PROJECT_NAME`.
 
-Each node uses `/data/node-<id>` in the state volume. HTTP is published on a
-separate automatically assigned loopback port for every replica, and gRPC stays
-on the Compose network. Health checks report whether the REST server responds,
+Each node uses `/data/node-<id>` in the state volume. Compose publishes the
+client and peer APIs on one automatically assigned loopback port per replica.
+Health checks report whether the REST server responds,
 including on a follower or a node without a quorum.
 
 Logging uses `RUST_LOG`, for example `RUST_LOG=raft=debug` or

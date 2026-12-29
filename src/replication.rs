@@ -2,27 +2,31 @@
 use std::{borrow::Borrow, io, sync::Arc, time::Duration};
 
 use anyhow::{Result, ensure};
-use prost::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::proto::{AppendEntriesRequest, AppendEntriesResponse, LogEntry};
+use crate::rpc::{AppendEntriesRequest, AppendEntriesResponse};
 
 pub const MAX_COMMAND_BYTES: usize = 1024 * 1024 * 1024;
 pub const MAX_COMMAND_DEPTH: usize = 64;
 pub const MAX_BATCH_BYTES: usize = 128 * 1024;
 pub const MAX_BATCH_ENTRIES: usize = 64;
-// AppendEntries metadata and the entry's protobuf envelope are extra to the
-// command itself. Both tonic and the journal use 32-bit length fields.
+// A maximum-sized command is sent alone, with room for JSON RPC metadata.
 pub const MAX_RPC_BYTES: usize = MAX_COMMAND_BYTES + 1024;
 pub const MAX_PAGE_ENTRIES: usize = 100;
 pub(crate) const LARGE_RPC_TIMEOUT: Duration = Duration::from_secs(180);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Entry {
     pub term: u64,
-    // Outer Option distinguishes a no-op from the JSON command `null`.
+    // A missing field is a no-op. An explicit JSON null is a client command.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_command")]
     pub command: Option<Value>,
+}
+
+fn present_command<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 pub fn validate_command(command: &Value) -> Result<()> {
@@ -94,7 +98,7 @@ mod tests {
             leader_http_port: 8082,
             prev_log_index: prev,
             prev_log_term: term,
-            entries: terms.iter().map(|&term| entry(term).wire()).collect(),
+            entries: terms.iter().map(|&term| entry(term).into()).collect(),
             leader_commit: commit,
         }
     }
@@ -164,7 +168,7 @@ mod tests {
                 .is_err()
         );
         let mut req = request(1, 1, &[2], 2);
-        req.entries[0].command_json = Some("\"different\"".into());
+        Arc::make_mut(&mut req.entries[0]).command = Some(json!("different"));
         assert!(
             log.plan_append(&req, ReplicatedLog::decode(&req).unwrap())
                 .is_err()
@@ -176,8 +180,8 @@ mod tests {
         let mut log = log(&vec![1; MAX_BATCH_ENTRIES + 10]);
         assert_eq!(log.batch(1).len(), MAX_BATCH_ENTRIES);
         assert!(log.batch(log.last_index() + 1).is_empty());
-        assert_eq!(log.batch_through(2, 3).len(), 2);
-        assert!(log.batch_through(4, 3).is_empty());
+        assert_eq!(log.batch_through(2, 3).0.len(), 2);
+        assert!(log.batch_through(4, 3).0.is_empty());
         let command = json!("x".repeat(MAX_BATCH_BYTES / 4));
         log.replace(
             1,
@@ -192,13 +196,7 @@ mod tests {
         .unwrap();
         let batch = log.batch(1);
         assert!(batch.len() < 20 && !batch.is_empty());
-        assert!(
-            batch
-                .iter()
-                .map(|e| prost::Message::encoded_len(e) + 8)
-                .sum::<usize>()
-                <= MAX_BATCH_BYTES
-        );
+        assert!(serde_json::to_vec(&batch).unwrap().len() <= MAX_BATCH_BYTES);
         log.replace(
             2,
             vec![
@@ -212,7 +210,7 @@ mod tests {
         .unwrap();
         assert_eq!(log.batch(1).len(), 1);
         assert_eq!(log.batch(2).len(), 1);
-        assert!(log.large_entry(2).is_some());
+        assert!(log.batch_through(2, 3).1 > MAX_BATCH_BYTES);
         assert_eq!(log.batch(3).len(), 1);
     }
 
@@ -229,34 +227,31 @@ mod tests {
             assert!(ReplicatedLog::decode(&req).is_err());
         }
         let mut req = request(0, 0, &[1], 0);
-        req.entries[0].command_json = Some("invalid json".into());
-        assert!(ReplicatedLog::decode(&req).is_err());
-        req.entries[0].command_json = Some(format!(
-            "{}null{}",
-            "[".repeat(MAX_COMMAND_DEPTH + 1),
-            "]".repeat(MAX_COMMAND_DEPTH + 1)
-        ));
+        let mut command = Value::Null;
+        for _ in 0..=MAX_COMMAND_DEPTH {
+            command = Value::Array(vec![command]);
+        }
+        Arc::make_mut(&mut req.entries[0]).command = Some(command);
         assert!(ReplicatedLog::decode(&req).is_err());
     }
 
     #[test]
     fn maximum_command_fits_in_a_single_rpc() {
-        let entry = LogEntry {
+        let entry = Entry {
             term: u64::MAX,
-            command_json: Some(String::new()),
+            command: Some(Value::Null),
         };
         let request = AppendEntriesRequest {
             term: u64::MAX,
             leader_id: u64::MAX,
-            leader_http_port: u32::MAX,
+            leader_http_port: u16::MAX,
             prev_log_index: u64::MAX - 2,
             prev_log_term: u64::MAX,
-            entries: vec![entry],
+            entries: vec![entry.into()],
             leader_commit: u64::MAX,
         };
-        // Enlarging the command affects two protobuf length prefixes, each
-        // growing by at most four bytes. No GiB-sized test allocation needed.
-        assert!(request.encoded_len() + MAX_COMMAND_BYTES + 8 <= MAX_RPC_BYTES);
+        // Commands are embedded directly, so their compact JSON size is unchanged.
+        assert!(serde_json::to_vec(&request).unwrap().len() + MAX_COMMAND_BYTES <= MAX_RPC_BYTES);
     }
 
     #[test]
@@ -273,7 +268,12 @@ mod tests {
                 .unwrap(),
             entry
         );
-        assert_eq!(entry.wire().command_json.as_deref(), Some("null"));
+        let wire = serde_json::to_value(&entry).unwrap();
+        assert_eq!(wire, json!({"term":1, "command":null}));
+        assert_eq!(serde_json::from_value::<Entry>(wire).unwrap(), entry);
+        let noop: Entry = serde_json::from_value(json!({"term":1})).unwrap();
+        assert_eq!(noop.command, None);
+        assert_eq!(serde_json::to_value(noop).unwrap(), json!({"term":1}));
     }
 
     #[test]
@@ -318,10 +318,12 @@ mod tests {
                 leader_http_port: 8082,
                 prev_log_index: 0,
                 prev_log_term: 0,
-                entries: vec![entry.wire()],
+                entries: vec![entry.clone().into()],
                 leader_commit: 0,
             };
-            assert_eq!(ReplicatedLog::decode(&req).unwrap(), vec![entry.clone()]);
+            let wire = serde_json::to_vec(&req).unwrap();
+            let received = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(ReplicatedLog::decode(&received).unwrap(), vec![entry.clone()]);
             let bytes = serde_json::to_vec(&StoredEntry::from(&entry)).unwrap();
             assert_eq!(
                 serde_json::from_slice::<StoredEntry>(&bytes)
@@ -364,15 +366,6 @@ impl StoredEntry {
     }
 }
 
-impl Entry {
-    pub fn wire(&self) -> LogEntry {
-        LogEntry {
-            term: self.term,
-            command_json: self.command.as_ref().map(Value::to_string),
-        }
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct PreparedEntry {
     entry: Arc<Entry>,
@@ -380,31 +373,18 @@ pub(crate) struct PreparedEntry {
 }
 
 impl PreparedEntry {
-    pub(crate) fn new(entry: Entry) -> Result<Self> {
+    pub(crate) fn new(entry: impl Into<Arc<Entry>>) -> Result<Self> {
+        let entry = entry.into();
         let command_bytes = entry.command.as_ref().map(command_size).transpose()?;
         Ok(Self {
-            entry: Arc::new(entry),
+            entry,
             command_bytes: command_bytes.unwrap_or(0),
         })
     }
 
-    fn batch_bytes(&self) -> usize {
-        // Two protobuf envelopes and the term take at most 25 bytes.
-        self.command_bytes + 32
-    }
-
-    pub(crate) fn wire(&self) -> Result<LogEntry> {
-        let mut bytes = Vec::with_capacity(self.command_bytes);
-        let command_json = if let Some(command) = &self.entry.command {
-            serde_json::to_writer(&mut bytes, command)?;
-            Some(String::from_utf8(bytes)?)
-        } else {
-            None
-        };
-        Ok(LogEntry {
-            term: self.entry.term,
-            command_json,
-        })
+    pub(crate) fn batch_bytes(&self) -> usize {
+        // Include JSON field names, a 20-digit term, delimiters and separator.
+        self.command_bytes + 48
     }
 }
 
@@ -447,12 +427,6 @@ impl ReplicatedLog {
         usize::try_from(index.checked_sub(1)?)
             .ok()
             .and_then(|i| self.entries.get(i))
-    }
-
-    pub(crate) fn large_entry(&self, index: u64) -> Option<PreparedEntry> {
-        self.prepared_entry(index)
-            .filter(|entry| entry.batch_bytes() > MAX_BATCH_BYTES)
-            .cloned()
     }
 
     pub(crate) fn commands(&self) -> impl Iterator<Item = &Value> {
@@ -502,11 +476,11 @@ impl ReplicatedLog {
         Ok(())
     }
 
-    pub fn batch(&self, from: u64) -> Vec<LogEntry> {
-        self.batch_through(from, self.last_index())
+    pub fn batch(&self, from: u64) -> Vec<Arc<Entry>> {
+        self.batch_through(from, self.last_index()).0
     }
 
-    pub(crate) fn batch_through(&self, from: u64, through: u64) -> Vec<LogEntry> {
+    pub(crate) fn batch_through(&self, from: u64, through: u64) -> (Vec<Arc<Entry>>, usize) {
         let mut bytes = 0;
         let mut batch = Vec::new();
         for index in from..=through.min(self.last_index()) {
@@ -518,9 +492,9 @@ impl ReplicatedLog {
                 break;
             }
             bytes += size;
-            batch.push(entry.entry.wire());
+            batch.push(Arc::clone(&entry.entry));
         }
-        batch
+        (batch, bytes)
     }
 
     pub fn decode(request: &AppendEntriesRequest) -> Result<Vec<Entry>> {
@@ -535,7 +509,6 @@ impl ReplicatedLog {
             request.entries.len() <= MAX_BATCH_ENTRIES,
             "too many entries"
         );
-        ensure!(request.encoded_len() <= MAX_RPC_BYTES, "RPC too large");
         ensure!(
             (request.prev_log_index == 0) == (request.prev_log_term == 0),
             "invalid previous entry"
@@ -560,18 +533,7 @@ impl ReplicatedLog {
                     "invalid entry term"
                 );
                 previous = entry.term;
-                let command = entry
-                    .command_json
-                    .as_ref()
-                    .map(|json| {
-                        ensure!(json.len() <= MAX_COMMAND_BYTES, "command too large");
-                        serde_json::from_str::<Value>(json).map_err(Into::into)
-                    })
-                    .transpose()?;
-                let entry = PreparedEntry::new(Entry {
-                    term: entry.term,
-                    command,
-                })?;
+                let entry = PreparedEntry::new(Arc::clone(entry))?;
                 command_bytes += entry.command_bytes;
                 ensure!(
                     command_bytes <= MAX_COMMAND_BYTES,

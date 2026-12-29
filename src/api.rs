@@ -172,11 +172,8 @@ async fn get_log(State(state): State<ApiState>) -> Result<Response, ApiError> {
     .map_err(|_| unavailable())
 }
 
-async fn write(
-    State(state): State<ApiState>,
-    OriginalUri(uri): OriginalUri,
-    request: Request,
-) -> Result<Json<Value>, ApiError> {
+// Buffer with the route's limit so large JSON bodies can be parsed off the runtime.
+pub(crate) async fn json_bytes(request: Request) -> Result<Bytes, JsonRejection> {
     let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -186,11 +183,17 @@ async fn write(
         media_type.type_() == mime::APPLICATION
             && (media_type.subtype() == mime::JSON || media_type.suffix() == Some(mime::JSON))
     }) {
-        return Err(json_error(MissingJsonContentType::default().into()));
+        return Err(MissingJsonContentType::default().into());
     }
-    let bytes = Bytes::from_request(request, &state)
-        .await
-        .map_err(|error| json_error(error.into()))?;
+    Bytes::from_request(request, &()).await.map_err(Into::into)
+}
+
+async fn write(
+    State(state): State<ApiState>,
+    OriginalUri(uri): OriginalUri,
+    request: Request,
+) -> Result<Json<Value>, ApiError> {
+    let bytes = json_bytes(request).await.map_err(json_error)?;
     let op = uri.path().trim_start_matches('/').to_owned();
     let (size, command) = tokio::task::spawn_blocking(move || {
         let Json(body) = Json::<Value>::from_bytes(&bytes).map_err(json_error)?;

@@ -3,7 +3,6 @@ use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     process::{Child, Command, Stdio},
-    thread::sleep,
     time::{Duration, Instant},
 };
 
@@ -45,27 +44,25 @@ fn request(
     ))
 }
 
-#[test]
-fn in_memory_binary_reads_config_and_commits_without_a_state_directory() {
+#[tokio::test]
+async fn in_memory_binary_reads_config_and_commits_without_a_state_directory() {
     let dir = tempdir().unwrap();
     let config = dir.path().join("config.yaml");
     let state = dir.path().join("unused-state");
-    let grpc = TcpListener::bind("127.0.0.1:0").unwrap();
     let http = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = http.local_addr().unwrap();
     // JSON is also valid YAML, avoiding path quoting assumptions in the fixture.
     std::fs::write(
         &config,
         json!({
-            "node_id": 1, "grpc_bind": grpc.local_addr().unwrap(), "http_bind": address,
+            "node_id": 1, "http_bind": address,
             "data_dir": state, "heartbeat_interval_ms": 20, "election_timeout_min_ms": 100,
             "election_timeout_max_ms": 200, "rpc_timeout_ms": 50,
-            "nodes": [{"id": 1, "address": format!("http://{}", grpc.local_addr().unwrap())}]
+            "nodes": [{"id": 1, "address": format!("http://{address}")}]
         })
         .to_string(),
     )
     .unwrap();
-    drop(grpc);
     drop(http);
     let mut child = NodeProcess(
         Command::new(env!("CARGO_BIN_EXE_raft"))
@@ -94,7 +91,21 @@ fn in_memory_binary_reads_config_and_commits_without_a_state_directory() {
             assert_eq!((status, response), (503, json!({"error":"leader_unknown"})));
         }
         assert!(Instant::now() < deadline, "node did not become leader");
-        sleep(Duration::from_millis(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Both Raft routes share the client port. This node has no remote members.
+    for (path, body) in [
+        ("/raft/request-vote", json!({
+            "term":2, "candidate_id":2, "last_log_index":0, "last_log_term":0
+        })),
+        ("/raft/append-entries", json!({
+            "term":2, "leader_id":2, "leader_http_port":8082, "prev_log_index":0,
+            "prev_log_term":0, "entries":[], "leader_commit":0
+        })),
+    ] {
+        let (status, error) = request(address, "POST", path, &body.to_string()).unwrap();
+        assert_eq!(status, 422);
+        assert!(error["error"].is_string());
     }
     assert_eq!(
         request(address, "GET", "/query?key=example", "").unwrap(),

@@ -1,4 +1,4 @@
-//! Real tonic transport with durable or volatile nodes and controllable partitions.
+//! Real HTTP transport with durable or volatile nodes and controllable partitions.
 use std::{
     sync::{
         Arc,
@@ -11,18 +11,17 @@ use anyhow::Result;
 use axum::{
     Router,
     body::{Body, to_bytes},
+    extract::{Request, State},
     http::{Request as HttpRequest, StatusCode},
+    middleware::{Next, from_fn_with_state},
+    response::{IntoResponse, Response},
 };
 use raft::{
     config::{Config, Peer},
     election::{Role, Status},
     node::{ClientError, Inbound, LogPage, Node, Proposal},
-    proto::{
-        AppendEntriesRequest, AppendEntriesResponse, VoteRequest, VoteResponse,
-        election_server::{Election, ElectionServer},
-    },
     replication::{MAX_BATCH_BYTES, MAX_RPC_BYTES},
-    transport::ElectionService,
+    transport,
 };
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
@@ -32,9 +31,7 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
-use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
-use tonic::{Request, Response, Status as RpcStatus};
 use tower::ServiceExt;
 
 async fn request(
@@ -61,52 +58,35 @@ async fn request(
 }
 
 // Cut links between two groups while all nodes and their timers keep running.
-struct PartitionableService {
+#[derive(Clone)]
+struct Network {
     id: u64,
     partition: Arc<AtomicU64>,
-    slow_large_append_ms: Arc<AtomicU64>,
-    inner: ElectionService,
+    append_delay_ms: Arc<AtomicU64>,
 }
 
-impl PartitionableService {
-    fn check_link(&self, remote: u64) -> Result<(), RpcStatus> {
-        let group = self.partition.load(Ordering::SeqCst);
-        if ((group >> self.id) & 1) != ((group >> remote) & 1) {
-            Err(RpcStatus::unavailable("test network partition"))
-        } else {
-            Ok(())
+async fn simulate_network(State(network): State<Network>, request: Request, next: Next) -> Response {
+    let group = network.partition.load(Ordering::SeqCst);
+    let delay = network.append_delay_ms.load(Ordering::SeqCst);
+    if group == 0 && delay == 0 {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let bytes = to_bytes(body, MAX_RPC_BYTES).await.unwrap();
+    if group != 0 {
+        let rpc: Value = serde_json::from_slice(&bytes).unwrap();
+        let remote = rpc["candidate_id"].as_u64().or_else(|| rpc["leader_id"].as_u64()).unwrap();
+        if ((group >> network.id) & 1) != ((group >> remote) & 1) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     }
-}
-
-#[tonic::async_trait]
-impl Election for PartitionableService {
-    async fn request_vote(
-        &self,
-        request: Request<VoteRequest>,
-    ) -> Result<Response<VoteResponse>, RpcStatus> {
-        self.check_link(request.get_ref().candidate_id)?;
-        self.inner.request_vote(request).await
+    // Delay data replication but let empty heartbeats travel normally.
+    if delay != 0 && (bytes.len() > MAX_BATCH_BYTES
+        || serde_json::from_slice::<Value>(&bytes).unwrap()["entries"]
+            .as_array().is_some_and(|entries| !entries.is_empty())) {
+        sleep(Duration::from_millis(delay)).await;
     }
-
-    async fn append_entries(
-        &self,
-        request: Request<AppendEntriesRequest>,
-    ) -> Result<Response<AppendEntriesResponse>, RpcStatus> {
-        self.check_link(request.get_ref().leader_id)?;
-        let delay = self.slow_large_append_ms.load(Ordering::SeqCst);
-        if delay != 0
-            && request.get_ref().entries.iter().any(|entry| {
-                entry
-                    .command_json
-                    .as_ref()
-                    .is_some_and(|json| json.len() > MAX_BATCH_BYTES)
-            })
-        {
-            sleep(Duration::from_millis(delay)).await;
-        }
-        self.inner.append_entries(request).await
-    }
+    next.run(Request::from_parts(parts, Body::from(bytes))).await
 }
 
 struct Running {
@@ -121,7 +101,7 @@ struct Cluster {
     configs: Vec<Config>,
     running: Vec<Option<Running>>,
     partition: Arc<AtomicU64>,
-    slow_large_append_ms: Arc<AtomicU64>,
+    append_delay_ms: Arc<AtomicU64>,
     in_memory: bool,
 }
 
@@ -149,8 +129,7 @@ impl Cluster {
             .enumerate()
             .map(|(i, listener)| Config {
                 node_id: Some(i as u64 + 1),
-                grpc_bind: listener.local_addr().unwrap(),
-                http_bind: format!("127.0.0.1:{}", 8081 + i).parse().unwrap(),
+                http_bind: listener.local_addr().unwrap(),
                 data_dir: dir.path().join(format!("node-{}", i + 1)),
                 nodes: peers.clone(),
                 heartbeat_interval_ms: 40,
@@ -165,7 +144,7 @@ impl Cluster {
             configs,
             running: (0..count).map(|_| None).collect(),
             partition: Arc::new(AtomicU64::new(0)),
-            slow_large_append_ms: Arc::new(AtomicU64::new(0)),
+            append_delay_ms: Arc::new(AtomicU64::new(0)),
             in_memory,
         };
         for (i, listener) in listeners.into_iter().enumerate() {
@@ -186,25 +165,15 @@ impl Cluster {
         let mut tasks = JoinSet::new();
         let child = token.clone();
         tasks.spawn(async move { node.run(child).await });
-        let service = ElectionServer::new(PartitionableService {
+        let network = Network {
             id: i as u64 + 1,
             partition: self.partition.clone(),
-            slow_large_append_ms: self.slow_large_append_ms.clone(),
-            inner: ElectionService::new(sender.clone(), self.configs[i].rpc_timeout()),
-        })
-        .max_decoding_message_size(MAX_RPC_BYTES)
-        .max_encoding_message_size(MAX_RPC_BYTES);
-        let child = token.clone();
-        tasks.spawn(async move {
-            tonic::transport::Server::builder()
-                .add_service(service)
-                .serve_with_incoming_shutdown(
-                    TcpListenerStream::new(listener),
-                    child.cancelled_owned(),
-                )
-                .await?;
-            Ok(())
-        });
+            append_delay_ms: self.append_delay_ms.clone(),
+        };
+        let peers = transport::router(sender.clone(), self.configs[i].rpc_timeout())
+            .layer(from_fn_with_state(network, simulate_network));
+        let app = raft::api::router(status.clone(), sender.clone()).merge(peers);
+        tasks.spawn(transport::serve(listener, app, token.clone()));
         self.running[i] = Some(Running {
             sender,
             status,
@@ -215,7 +184,7 @@ impl Cluster {
 
     async fn start(&mut self, i: usize) {
         assert!(self.running[i].is_none());
-        let listener = TcpListener::bind(self.configs[i].grpc_bind).await.unwrap();
+        let listener = TcpListener::bind(self.configs[i].http_bind).await.unwrap();
         self.start_with(i, listener).await;
     }
 
@@ -395,7 +364,7 @@ async fn large_rest_write_survives_slow_replication_follower_catchup_and_restart
     let term = cluster.logs(leader).await.current_term;
     cluster.stop(lagging).await;
     // Longer than both the normal RPC timeout and election timeout.
-    cluster.slow_large_append_ms.store(950, Ordering::SeqCst);
+    cluster.append_delay_ms.store(950, Ordering::SeqCst);
     let pair =
         json!({"key":"large","value":{"payload":"x".repeat(5 * 1024 * 1024),"enabled":true}});
     let logged_pair = json!({"op":"query","key":"large","value":pair["value"]});
@@ -418,7 +387,7 @@ async fn large_rest_write_survives_slow_replication_follower_catchup_and_restart
         (StatusCode::OK, json!([logged_pair]))
     );
 
-    cluster.slow_large_append_ms.store(0, Ordering::SeqCst);
+    cluster.append_delay_ms.store(0, Ordering::SeqCst);
     cluster.start(lagging).await;
     cluster.caught_up(index).await;
     assert_eq!(
@@ -672,6 +641,55 @@ async fn concurrent_writes_acknowledge_the_exact_applied_entry() {
     assert_eq!(
         request(cluster.api(leader), "GET", "/query?key=test", None).await,
         (StatusCode::OK, json!({"key":"test","value":value}))
+    );
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cas_counter_keeps_progress_when_data_appends_stall() {
+    let mut cluster = Cluster::with_memory(3, true).await;
+    let leader = cluster.leader().await;
+    let app = cluster.api(leader);
+    let initial = write(app.clone(), "/query", json!({"key":"count","value":0})).await;
+    cluster.caught_up(initial).await;
+    let term = cluster.logs(leader).await.current_term;
+
+    // Hold back ordinary data RPCs longer than the maximum election timeout.
+    // Heartbeats must maintain leadership without acknowledging those entries.
+    cluster.append_delay_ms.store(1500, Ordering::SeqCst);
+    let mut clients = JoinSet::new();
+    for _ in 0..10 {
+        let app = app.clone();
+        clients.spawn(async move {
+            let mut successes = 0;
+            while successes < 20 {
+                let (status, body) = request(app.clone(), "GET", "/query?key=count", None).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let n = body["value"].as_u64().unwrap();
+                let cas = json!({"key":"count","expected":n,"new":n+1});
+                let (status, body) = request(app.clone(), "POST", "/cas", Some(cas)).await;
+                match status {
+                    StatusCode::OK => successes += 1,
+                    StatusCode::PRECONDITION_FAILED => assert_eq!(body, json!({"error":"mismatch"})),
+                    _ => panic!("CAS {n} failed with {status}: {body}"),
+                }
+            }
+        });
+    }
+    sleep(Duration::from_millis(950)).await;
+    cluster.append_delay_ms.store(0, Ordering::SeqCst);
+    let stalled = cluster.logs(leader).await;
+    assert_eq!(stalled.commit_index, initial);
+    assert!(stalled.last_log_index > initial);
+    assert_eq!(stalled.current_term, term);
+    timeout(Duration::from_secs(15), async {
+        while let Some(result) = clients.join_next().await {
+            result.unwrap();
+        }
+    }).await.unwrap();
+    assert_eq!(
+        request(app, "GET", "/query?key=count", None).await,
+        (StatusCode::OK, json!({"key":"count","value":200}))
     );
     cluster.shutdown().await;
 }

@@ -33,8 +33,6 @@ services:
       - state:/data
     ports:
       - 127.0.0.1::8080
-    expose:
-      - 50051
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "--silent", "--max-time", "2", "http://127.0.0.1:8080/query?key=_health"]

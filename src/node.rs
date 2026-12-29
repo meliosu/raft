@@ -9,7 +9,6 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use log::{debug, info, trace, warn};
-use prost::Message;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::{
@@ -18,21 +17,18 @@ use tokio::{
     time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout},
 };
 use tokio_util::sync::CancellationToken;
-use tonic::{Request, Status as RpcStatus, transport::Endpoint};
 
 use crate::{
     config::Config,
     election::{Election, Role, Status},
-    proto::{
-        AppendEntriesRequest, AppendEntriesResponse, VoteRequest, VoteResponse,
-        election_client::ElectionClient,
-    },
     replication::{
-        Entry, LARGE_RPC_TIMEOUT, MAX_BATCH_BYTES, MAX_PAGE_ENTRIES, MAX_RPC_BYTES, PreparedEntry,
+        Entry, LARGE_RPC_TIMEOUT, MAX_BATCH_BYTES, MAX_PAGE_ENTRIES, PreparedEntry,
         ReplicatedLog,
     },
+    rpc::{AppendEntriesRequest, AppendEntriesResponse, VoteRequest, VoteResponse},
     state_machine::{CommandError, KeyValueStore, ProposalContext, StateMachine},
     storage::{HardState, Storage},
+    transport::PeerClient,
 };
 
 const MAX_PENDING: usize = 128;
@@ -86,11 +82,11 @@ pub struct LogPage {
 pub enum Inbound {
     Vote(
         VoteRequest,
-        oneshot::Sender<Result<VoteResponse, RpcStatus>>,
+        oneshot::Sender<Result<VoteResponse, String>>,
     ),
     Append(
         AppendEntriesRequest,
-        oneshot::Sender<Result<AppendEntriesResponse, RpcStatus>>,
+        oneshot::Sender<Result<AppendEntriesResponse, String>>,
     ),
     Propose(Value, oneshot::Sender<Result<Proposal, ClientError>>),
     /// Wait for application without taking a full state snapshot on success.
@@ -109,10 +105,8 @@ pub enum Inbound {
 
 enum Outbound {
     Vote(VoteRequest),
-    Append(AppendEntriesRequest, Option<PreparedEntry>),
+    Append(AppendEntriesRequest, usize),
 }
-
-type PeerClient = ElectionClient<tonic::transport::Channel>;
 
 enum Reply {
     Vote(VoteResponse),
@@ -126,7 +120,7 @@ struct Completion {
     prev_index: u64,
     last_index: u64,
     leader_commit: u64,
-    reply: Result<Reply, RpcStatus>,
+    reply: Result<Reply>,
 }
 
 struct Progress {
@@ -258,16 +252,7 @@ impl Node {
         let (status, receiver) = watch::channel(snapshot);
         let mut clients = HashMap::new();
         for peer in config.nodes.iter().filter(|peer| peer.id != id) {
-            let channel = Endpoint::from_shared(peer.address.clone())?
-                .connect_timeout(config.rpc_timeout())
-                .tcp_nodelay(true)
-                .connect_lazy();
-            clients.insert(
-                peer.id,
-                ElectionClient::new(channel)
-                    .max_decoding_message_size(MAX_RPC_BYTES)
-                    .max_encoding_message_size(MAX_RPC_BYTES),
-            );
+            clients.insert(peer.id, PeerClient::new(&peer.address, config.rpc_timeout())?);
         }
         Ok((
             Self {
@@ -379,30 +364,28 @@ impl Node {
     // A liveness-only AppendEntries proves no log progress. It can run alongside
     // a large append without updating next_index, match_index, or ack_commit.
     async fn heartbeat(
-        mut client: PeerClient,
+        client: &PeerClient,
         term: u64,
         leader_id: u64,
-        leader_http_port: u32,
+        leader_http_port: u16,
         limit: Duration,
-    ) -> Result<AppendEntriesResponse, RpcStatus> {
-        let mut request = Request::new(AppendEntriesRequest {
+    ) -> Result<AppendEntriesResponse> {
+        let request = AppendEntriesRequest {
             term,
             leader_id,
             leader_http_port,
             ..Default::default()
-        });
-        request.set_timeout(limit);
-        timeout(limit, client.append_entries(request))
+        };
+        timeout(limit, client.append_entries(request, 0))
             .await
-            .map_err(|_| RpcStatus::deadline_exceeded("heartbeat timed out"))?
-            .map(tonic::Response::into_inner)
+            .context("heartbeat timed out")?
     }
 
     async fn heartbeat_until_new_term(
         client: PeerClient,
         term: u64,
         leader_id: u64,
-        leader_http_port: u32,
+        leader_http_port: u16,
         limit: Duration,
         period: Duration,
     ) -> AppendEntriesResponse {
@@ -411,7 +394,7 @@ impl Node {
         loop {
             ticks.tick().await;
             if let Ok(response) =
-                Self::heartbeat(client.clone(), term, leader_id, leader_http_port, limit).await
+                Self::heartbeat(&client, term, leader_id, leader_http_port, limit).await
                 && response.term > term
             {
                 return response;
@@ -438,7 +421,7 @@ impl Node {
                 client.clone(),
                 term,
                 leader_id,
-                self.config.http_bind.port().into(),
+                self.config.http_bind.port(),
                 limit,
                 period,
             ));
@@ -460,20 +443,20 @@ impl Node {
         if !self.in_flight.insert(peer) {
             return;
         }
-        let mut client = self.clients[&peer].clone();
+        let client = self.clients[&peer].clone();
         let rpc_timeout = self.config.rpc_timeout();
         let period = Duration::from_millis(self.config.heartbeat_interval_ms);
         let leader_id = self.election.id;
-        let leader_http_port = self.config.http_bind.port().into();
+        let leader_http_port = self.config.http_bind.port();
         self.calls.spawn(async move {
             let (sent_term, prev_index, last_index, leader_commit, large) = match &outbound {
                 Outbound::Vote(r) => (r.term, 0, 0, 0, false),
-                Outbound::Append(r, large_entry) => (
+                Outbound::Append(r, batch_bytes) => (
                     r.term,
                     r.prev_log_index,
-                    r.prev_log_index + r.entries.len() as u64 + u64::from(large_entry.is_some()),
+                    r.prev_log_index + r.entries.len() as u64,
                     r.leader_commit,
-                    large_entry.is_some(),
+                    *batch_bytes > MAX_BATCH_BYTES,
                 ),
             };
             let limit = if large {
@@ -481,42 +464,20 @@ impl Node {
             } else {
                 rpc_timeout
             };
-            let heartbeat_client = client.clone();
             let call = async {
                 match outbound {
-                    Outbound::Vote(body) => {
-                        let mut request = Request::new(body);
-                        request.set_timeout(limit);
-                        client
-                            .request_vote(request)
-                            .await
-                            .map(|r| Reply::Vote(r.into_inner()))
-                    }
-                    Outbound::Append(mut body, large_entry) => {
-                        if let Some(entry) = large_entry {
-                            let wire_entry = tokio::task::spawn_blocking(move || entry.wire())
-                                .await
-                                .map_err(|error| RpcStatus::internal(error.to_string()))?
-                                .map_err(|error| RpcStatus::internal(error.to_string()))?;
-                            body.entries.push(wire_entry);
-                        }
-                        let mut request = Request::new(body);
-                        request.set_timeout(limit);
-                        client
-                            .append_entries(request)
-                            .await
-                            .map(|r| Reply::Append(r.into_inner()))
+                    Outbound::Vote(body) => client.request_vote(body).await.map(Reply::Vote),
+                    Outbound::Append(body, batch_bytes) => {
+                        client.append_entries(body, batch_bytes).await.map(Reply::Append)
                     }
                 }
             };
             let call = async {
-                timeout(limit, call)
-                    .await
-                    .unwrap_or_else(|_| Err(RpcStatus::deadline_exceeded("peer RPC timed out")))
+                timeout(limit, call).await.context("peer RPC timed out")?
             };
             let reply = if large {
                 let keep_alive = Self::heartbeat_until_new_term(
-                    heartbeat_client,
+                    client.clone(),
                     sent_term,
                     leader_id,
                     leader_http_port,
@@ -553,9 +514,7 @@ impl Node {
                         "node={} invalid vote candidate={} term={}",
                         self.election.id, request.candidate_id, request.term
                     );
-                    let _ = reply.send(Err(RpcStatus::invalid_argument(
-                        "invalid candidate, term, or log tail",
-                    )));
+                    let _ = reply.send(Err("invalid candidate, term, or log tail".into()));
                     return Ok(());
                 }
                 let mut next = self.election.clone();
@@ -567,39 +526,30 @@ impl Node {
                 self.commit_election(next).await?;
                 let _ = reply.send(Ok(response));
             }
-            Inbound::Append(mut request, reply) => {
+            Inbound::Append(request, reply) => {
                 if !self.election.is_remote_member(request.leader_id) || request.term == 0 {
                     warn!(
                         "node={} invalid AppendEntries leader={} term={}",
                         self.election.id, request.leader_id, request.term
                     );
-                    let _ = reply.send(Err(RpcStatus::invalid_argument(
-                        "leader must be another member and term must be positive",
-                    )));
+                    let _ = reply.send(Err(
+                        "leader must be another member and term must be positive".into(),
+                    ));
                     return Ok(());
                 }
-                let large = request.encoded_len() > MAX_BATCH_BYTES;
                 let entry_count = request.entries.len();
-                let decoded = if large {
-                    // Release the wire JSON before allocating the journal frame.
-                    let wire = request;
-                    let (metadata, decoded) = tokio::task::spawn_blocking(move || {
-                        let decoded = ReplicatedLog::decode_prepared(&wire);
-                        let mut metadata = wire;
-                        metadata.entries.clear();
-                        (metadata, decoded)
-                    })
-                    .await?;
-                    request = metadata;
-                    decoded
-                } else {
+                let decoded = if request.entries.is_empty() {
                     ReplicatedLog::decode_prepared(&request)
+                } else {
+                    // Computing compact command sizes can be expensive for large entries.
+                    let batch = request.clone();
+                    tokio::task::spawn_blocking(move || ReplicatedLog::decode_prepared(&batch)).await?
                 };
                 let entries = match decoded {
                     Ok(entries) => entries,
                     Err(error) => {
                         warn!("node={} invalid AppendEntries: {error}", self.election.id);
-                        let _ = reply.send(Err(RpcStatus::invalid_argument(error.to_string())));
+                        let _ = reply.send(Err(error.to_string()));
                         return Ok(());
                     }
                 };
@@ -620,9 +570,7 @@ impl Node {
                     }));
                     return Ok(());
                 }
-                self.leader_http_port = u16::try_from(request.leader_http_port)
-                    .ok()
-                    .filter(|port| *port != 0);
+                self.leader_http_port = (request.leader_http_port != 0).then_some(request.leader_http_port);
                 let plan = self.log.plan_prepared_append(&request, entries)?;
                 trace!(
                     "node={} AppendEntries leader={} term={} prev={} entries={} success={}",
@@ -634,6 +582,7 @@ impl Node {
                     plan.response.success
                 );
                 if let Some((from, entries)) = plan.mutation {
+                    let large = entries.iter().map(PreparedEntry::batch_bytes).sum::<usize>() > MAX_BATCH_BYTES;
                     self.replace_prepared_suffix(from, entries).await?;
                     if large {
                         // The actor did not run its election timer during disk
@@ -1062,25 +1011,18 @@ impl Node {
                 prev_log_index <= self.replication_index,
                 "replication progress exceeds released log tail"
             );
-            let large_entry = (progress.next_index <= self.replication_index)
-                .then(|| self.log.large_entry(progress.next_index))
-                .flatten();
-            let entries = if large_entry.is_some() {
-                Vec::new()
-            } else {
-                self.log
-                    .batch_through(progress.next_index, self.replication_index)
-            };
+            let (entries, batch_bytes) = self.log
+                .batch_through(progress.next_index, self.replication_index);
             let request = AppendEntriesRequest {
                 term: self.election.hard.current_term,
                 leader_id: self.election.id,
-                leader_http_port: self.config.http_bind.port().into(),
+                leader_http_port: self.config.http_bind.port(),
                 prev_log_index,
                 prev_log_term: self.log.term(prev_log_index).unwrap(),
                 entries,
                 leader_commit: self.log.commit_index,
             };
-            self.send(peer, Outbound::Append(request, large_entry));
+            self.send(peer, Outbound::Append(request, batch_bytes));
         }
         Ok(())
     }
@@ -1452,7 +1394,7 @@ mod tests {
                         term: 2,
                         command: Some(json!("durable")),
                     }
-                    .wire(),
+                    .into(),
                 ],
                 leader_commit: 1,
             },
@@ -1564,7 +1506,7 @@ mod tests {
                         term: 3,
                         command: Some(Value::Null),
                     }
-                    .wire(),
+                    .into(),
                 ],
                 leader_commit: 1,
             },
@@ -1794,12 +1736,12 @@ mod tests {
                     term: 1,
                     command: Some(json!({"op":"inc"})),
                 }
-                .wire(),
+                .into(),
                 Entry {
                     term: 1,
                     command: Some(json!({"op":"reset"})),
                 }
-                .wire(),
+                .into(),
             ],
             leader_commit: 0,
         };
@@ -1823,7 +1765,7 @@ mod tests {
                     term: 2,
                     command: Some(json!({"op":"inc"})),
                 }
-                .wire(),
+                .into(),
             ],
             leader_commit: 2,
         };
@@ -1856,7 +1798,7 @@ mod tests {
                             term: 1,
                             command: Some(json!({"op":op})),
                         }
-                        .wire()
+                        .into()
                     })
                     .collect(),
                 leader_commit: 2,
@@ -1899,7 +1841,7 @@ mod tests {
                         term: 2,
                         command: Some(json!({"op":"dec"})),
                     }
-                    .wire(),
+                    .into(),
                 ],
                 leader_commit: 3,
             },
@@ -2030,7 +1972,7 @@ mod tests {
                         term: 1,
                         command: Some(Value::Null),
                     }
-                    .wire(),
+                    .into(),
                 ],
                 leader_commit: 0,
             },

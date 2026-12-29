@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::{
-    proto::{VoteRequest, VoteResponse},
+    rpc::{VoteRequest, VoteResponse},
     storage::HardState,
 };
 
