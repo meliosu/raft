@@ -1,9 +1,10 @@
 node_id: 3
 http_bind: 10.92.108.240:8003
 data_dir: data/node-3
-heartbeat_interval_ms: 150
-election_timeout_min_ms: 750
-election_timeout_max_ms: 1500
+heartbeat_interval_ms: 50
+election_timeout_min_ms: 150
+election_timeout_max_ms: 300
+rpc_timeout_ms: 150
 nodes:
   - id: 1
     address: http://10.92.108.104:22231
